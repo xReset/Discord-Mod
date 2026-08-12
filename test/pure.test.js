@@ -213,3 +213,10 @@ test("channel retain warm-fetch on CHANNEL_SELECT", () => {
   assert.ok(SRC.includes("retain: true"), "retain default ON in settings");
   assert.ok(SRC.includes("retain(on)"), "DCMod.retain API");
 });
+
+test("large attachment video warmup skips WebRTC streams", () => {
+  assert.ok(SRC.includes('video.preload = "auto"'), "attachment videos must buffer before playback");
+  assert.ok(SRC.includes("video.srcObject"), "voice/camera/stream videos must stay untouched");
+  assert.ok(SRC.includes('addEventListener("pointerover"'), "hover must warm attachments");
+  assert.ok(SRC.includes('addEventListener("play"'), "play must warm attachments");
+});

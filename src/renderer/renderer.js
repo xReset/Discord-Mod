@@ -532,6 +532,26 @@
       : ``;
   }
 
+  // Large attachment videos can outrun Discord's metadata-only buffering and
+  // stutter even when local playback is smooth. Start full buffering when the
+  // user points at, focuses, or plays a file-backed video. Never touch WebRTC
+  // videos (voice/camera/streams use srcObject).
+  let _mediaWarmInstalled = false;
+  function _warmAttachmentVideo(target) {
+    const video = target && target.closest ? target.closest("video") : null;
+    if (!video || video.srcObject || video.preload === "auto") return;
+    video.preload = "auto";
+  }
+
+  function installMediaWarmup() {
+    if (_mediaWarmInstalled) return true;
+    _mediaWarmInstalled = true;
+    document.addEventListener("pointerover", (e) => _warmAttachmentVideo(e.target), true);
+    document.addEventListener("focusin", (e) => _warmAttachmentVideo(e.target), true);
+    document.addEventListener("play", (e) => _warmAttachmentVideo(e.target), true);
+    return true;
+  }
+
   // ---------------------------------------------------------------------------
   // Deleted-message viewer
   // ---------------------------------------------------------------------------
@@ -1693,6 +1713,7 @@
     installContextMenu();
     installAvatarMenu();
     installWindowControls();
+    const _mediaOk = installMediaWarmup();
     installHoverPrefetch();
     const _delOk = hookOutgoingDeletes();
     restoreM(); // dispatcher captured — stop taxing every Function .m read
@@ -1722,6 +1743,7 @@
       " ctxMenu=" + (window.__DCMOD_CTX_INSTALLED__ ? "ok" : "FAIL") +
       " avatarMenu=" + (window.__DCMOD_AVATAR__ ? "ok" : "FAIL") +
       " winctl=" + (window.__DCMOD_WINCTL__ ? "ok" : "skip") +
+      " media=" + (_mediaOk ? "ok" : "FAIL") +
       " msgStore=" + (_msgStore() ? "ok" : "miss") +
       " prefetch=" + (window.__DCMOD_PREFETCH__ ? (_fetchAction() ? "ok" : "no-fetch-action") : "off") +
       " retain=" + (_retain ? "ok" : "off") +

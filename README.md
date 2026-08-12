@@ -10,6 +10,8 @@ Features today:
   `TRACK` dispatch and the network layer (fetch / XHR / sendBeacon). On by default.
 - **Fast UI** — collapses Discord's transition tweens to ~instant (menus, channel switches, popouts).
   Snappier *and* fewer composited frames (less GPU). On by default.
+- **Large-video warmup** — file-backed videos start full buffering on hover/focus/play to reduce
+  high-size MP4 stutter. Voice, camera, and screen-share streams remain untouched.
 - **Copy Avatar** — adds a native-looking item to the user context menu that copies a hi-res avatar PNG
   to your clipboard. In a server where they have a server-specific pfp you get both *Copy Server Avatar*
   and *Copy Avatar*.
