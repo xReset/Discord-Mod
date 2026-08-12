@@ -532,23 +532,32 @@
       : ``;
   }
 
-  // Large attachment videos can outrun Discord's metadata-only buffering and
-  // stutter even when local playback is smooth. Start full buffering when the
-  // user points at, focuses, or plays a file-backed video. Never touch WebRTC
-  // videos (voice/camera/streams use srcObject).
+  // GIF search results come from static.klipy.com after Discord's API response.
+  // Open that connection at boot so first picker load skips cold DNS/TLS setup.
+  // Attachment videos may also benefit from full buffering before playback.
+  // Never change an active load: doing so can abort play() and restart media.
   let _mediaWarmInstalled = false;
+  function _preconnectMedia(origin) {
+    if (document.querySelector('link[rel="preconnect"][href="' + origin + '"]')) return;
+    const link = document.createElement("link");
+    link.rel = "preconnect";
+    link.href = origin;
+    link.crossOrigin = "anonymous";
+    document.head.appendChild(link);
+  }
+
   function _warmAttachmentVideo(target) {
     const video = target && target.closest ? target.closest("video") : null;
-    if (!video || video.srcObject || video.preload === "auto") return;
+    if (!video || video.srcObject || video.preload === "auto" || video.readyState !== HTMLMediaElement.HAVE_NOTHING) return;
     video.preload = "auto";
   }
 
   function installMediaWarmup() {
     if (_mediaWarmInstalled) return true;
     _mediaWarmInstalled = true;
+    _preconnectMedia("https://static.klipy.com");
     document.addEventListener("pointerover", (e) => _warmAttachmentVideo(e.target), true);
     document.addEventListener("focusin", (e) => _warmAttachmentVideo(e.target), true);
-    document.addEventListener("play", (e) => _warmAttachmentVideo(e.target), true);
     return true;
   }
 

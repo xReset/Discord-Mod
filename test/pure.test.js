@@ -214,9 +214,11 @@ test("channel retain warm-fetch on CHANNEL_SELECT", () => {
   assert.ok(SRC.includes("retain(on)"), "DCMod.retain API");
 });
 
-test("large attachment video warmup skips WebRTC streams", () => {
+test("media warmup preconnects GIF CDN and skips active/WebRTC video", () => {
+  assert.ok(SRC.includes('_preconnectMedia("https://static.klipy.com")'), "GIF CDN must preconnect at boot");
   assert.ok(SRC.includes('video.preload = "auto"'), "attachment videos must buffer before playback");
   assert.ok(SRC.includes("video.srcObject"), "voice/camera/stream videos must stay untouched");
+  assert.ok(SRC.includes("video.readyState !== HTMLMediaElement.HAVE_NOTHING"), "active loads must stay untouched");
   assert.ok(SRC.includes('addEventListener("pointerover"'), "hover must warm attachments");
-  assert.ok(SRC.includes('addEventListener("play"'), "play must warm attachments");
+  assert.ok(!SRC.includes('addEventListener("play", (e) => _warmAttachmentVideo'), "play must not restart media");
 });
