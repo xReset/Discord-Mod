@@ -82,7 +82,13 @@
           const url = (input && typeof input === "object" && input.url) || input;
           if (_isTelemetryUrl(url)) {
             _telBlocked++;
-            return Promise.resolve(new Response("", { status: 204, statusText: "No Content" }));
+            // 204 is a NULL-BODY status: `new Response("", {status:204})` THROWS
+            // ("Response with null body status cannot have body"). That throw was
+            // synchronous inside window.fetch — callers expecting a promise blew up,
+            // and a throw raised inside a Flux dispatch leaves the dispatcher latched
+            // (`_currentDispatchActionType` never cleared) → every later dispatch dies
+            // → UI stops accepting clicks/typing. Body MUST be null here.
+            return Promise.resolve(new Response(null, { status: 204, statusText: "No Content" }));
           }
           return _fetch.apply(this, arguments);
         };
@@ -142,17 +148,33 @@
   // interceptor; obs* = our mutation-observer apply pass.
   // ---------------------------------------------------------------------------
   const _perf = { intMs: 0, intN: 0, obsMs: 0, obsN: 0, ltN: 0, ltMs: 0, since: 0 };
+  let _longTaskObserver = null;
   let _perfInterval = 0; // handle for the long-session perf sampler
   const _PERF_INTERVAL_MS = 5 * 60 * 1000; // sample every 5min
-  try {
-    _perf.since = performance.now();
-    new PerformanceObserver((l) => {
-      for (const e of l.getEntries()) {
-        _perf.ltN++;
-        _perf.ltMs += e.duration;
-      }
-    }).observe({ entryTypes: ["longtask"] });
-  } catch (e) {}
+  _perf.since = performance.now();
+
+  function startLongTaskObserver() {
+    if (_longTaskObserver) return;
+    try {
+      _longTaskObserver = new PerformanceObserver((l) => {
+        for (const e of l.getEntries()) {
+          _perf.ltN++;
+          _perf.ltMs += e.duration;
+        }
+      });
+      _longTaskObserver.observe({ entryTypes: ["longtask"] });
+    } catch (e) {
+      _longTaskObserver = null;
+    }
+  }
+
+  function stopLongTaskObserver() {
+    if (!_longTaskObserver) return;
+    try {
+      _longTaskObserver.disconnect();
+    } catch (e) {}
+    _longTaskObserver = null;
+  }
 
   function perfSnapshot() {
     const dt = Math.max(0.001, (performance.now() - _perf.since) / 1000);
@@ -534,8 +556,8 @@
 
   // GIF search results come from static.klipy.com after Discord's API response.
   // Open that connection at boot so first picker load skips cold DNS/TLS setup.
-  // Attachment videos may also benefit from full buffering before playback.
-  // Never change an active load: doing so can abort play() and restart media.
+  // Do not force attachment videos to preload. Chromium can restart an in-flight
+  // load when preload changes, interrupting playback and wasting bandwidth/memory.
   let _mediaWarmInstalled = false;
   function _preconnectMedia(origin) {
     if (document.querySelector('link[rel="preconnect"][href="' + origin + '"]')) return;
@@ -546,18 +568,10 @@
     document.head.appendChild(link);
   }
 
-  function _warmAttachmentVideo(target) {
-    const video = target && target.closest ? target.closest("video") : null;
-    if (!video || video.srcObject || video.preload === "auto" || video.readyState !== HTMLMediaElement.HAVE_NOTHING) return;
-    video.preload = "auto";
-  }
-
   function installMediaWarmup() {
     if (_mediaWarmInstalled) return true;
     _mediaWarmInstalled = true;
     _preconnectMedia("https://static.klipy.com");
-    document.addEventListener("pointerover", (e) => _warmAttachmentVideo(e.target), true);
-    document.addEventListener("focusin", (e) => _warmAttachmentVideo(e.target), true);
     return true;
   }
 
@@ -574,6 +588,7 @@
   const editHistory = new Map();
   const ghostPings = new Set();
   const EDIT_CAP = 300; // bound the edit-history map over long sessions
+  const EDIT_REVISIONS_CAP = 10; // bound repeated edits to one message
 
   // MessageStore + current-user id — resolved lazily (used by edit-snipe/ghost-ping).
   let _MessageStore = null;
@@ -615,6 +630,7 @@
       if (oldContent == null || newContent == null || oldContent === newContent) return;
       const arr = editHistory.get(m.id) || [];
       arr.push({ t: Date.now(), from: oldContent, to: newContent, channelId: chan });
+      if (arr.length > EDIT_REVISIONS_CAP) arr.splice(0, arr.length - EDIT_REVISIONS_CAP);
       editHistory.set(m.id, arr);
       while (editHistory.size > EDIT_CAP) editHistory.delete(editHistory.keys().next().value);
       if (DEBUG) log("editSnipe captured id=" + m.id + " revs=" + arr.length);
@@ -915,7 +931,6 @@
   //   - coalesce bursts to ONE applyAll per animation frame.
   // So with no deletions tracked (the common case) we cost nothing.
   let _obs = null;
-  let _rafScheduled = false;
 
   // Trailing 17-20 digit message id from a row element id
   // (chat-messages-<chan>-<id> / chat-messages___<id>).
@@ -943,7 +958,8 @@
         for (let j = 0; j < added.length; j++) {
           const node = added[j];
           if (node.nodeType !== 1) continue;
-          if (node.matches && node.matches("li[id]")) _tryRow(node);
+          // Content may mount under an existing row. Check that row too.
+          if (node.closest) _tryRow(node.closest("li[id]"));
           if (node.querySelectorAll) {
             const lis = node.querySelectorAll("li[id]");
             for (let k = 0; k < lis.length; k++) _tryRow(lis[k]);
@@ -951,19 +967,6 @@
         }
       }
     }
-    if (_rafScheduled) return;
-    _rafScheduled = true;
-    requestAnimationFrame(() => {
-      _rafScheduled = false;
-      if (_measuring) {
-        const t = performance.now();
-        applyAll();
-        _perf.obsMs += performance.now() - t;
-        _perf.obsN++;
-      } else {
-        applyAll();
-      }
-    });
   }
 
   function ensureObserver() {
@@ -1502,6 +1505,13 @@
       enabled = !enabled;
       _settings.enabled = enabled;
       _saveSettings();
+      if (enabled) {
+        ensureObserver();
+        applyAll();
+      } else if (_obs) {
+        _obs.disconnect();
+        _obs = null;
+      }
       log("deleted-message viewer:", enabled ? "ON" : "OFF");
       return enabled;
     },
@@ -1619,6 +1629,7 @@
     bench(secs) {
       secs = secs || 20;
       _measuring = true; // turn on perf timing for the benchmark window
+      startLongTaskObserver();
       this.setActive(true);
       perfReset();
       log("bench: phase ON for " + secs + "s — keep scrolling/using normally");
@@ -1633,6 +1644,8 @@
           log("bench OFF " + JSON.stringify(off));
           log("bench DELTA ltPerMin on=" + on.ltPerMin + " off=" + off.ltPerMin + " | blockMsPerMin on=" + on.blockMsPerMin + " off=" + off.blockMsPerMin);
           this.setActive(true);
+          _measuring = false;
+          if (!DEBUG) stopLongTaskObserver();
         }, secs * 1000);
       }, secs * 1000);
       return "running " + secs * 2 + "s — mirror your activity across both phases";
@@ -1647,6 +1660,7 @@
         return "no scroller";
       }
       _measuring = true; // turn on perf timing for the benchmark window
+      startLongTaskObserver();
       const self = this;
       const origTop = scroller.scrollTop;
       log("autoBench: scroller scrollHeight=" + scroller.scrollHeight + " — phase ON " + secs + "s");
@@ -1663,6 +1677,8 @@
           log("autoBench OFF " + JSON.stringify(off));
           log("autoBench RESULT ltPerMin on=" + on.ltPerMin + " off=" + off.ltPerMin + " | blockMsPerMin on=" + on.blockMsPerMin + " off=" + off.blockMsPerMin + " | ourMs on=" + (on.intMs + on.obsMs).toFixed(1));
           self.setActive(true);
+          _measuring = false;
+          if (!DEBUG) stopLongTaskObserver();
           scroller.scrollTop = origTop;
         });
       });
@@ -1705,7 +1721,13 @@
 
     injectStyle();
     injectSpeedStyle();
-    if (!installDispatcherHook(wreq)) {
+    let dispatcherReady = false;
+    try {
+      dispatcherReady = installDispatcherHook(wreq);
+    } catch (e) {
+      warn("dispatcher scan error", e && e.stack ? e.stack : String(e));
+    }
+    if (!dispatcherReady) {
       if (attempt % 20 === 0) {
         let maxC = 0;
         allRequires().forEach((r) => {
@@ -1760,23 +1782,20 @@
       " settings=" + JSON.stringify(_settings)
     );
     diag(); // auto-dump state so the log file is self-sufficient
-    // Passive baseline: measure our idle overhead for 30s, dump once.
-    perfReset();
-    setTimeout(() => {
-      log("perf baseline " + JSON.stringify(perfSnapshot()) + " noTrack=" + _noTrack + " telBlocked=" + _telBlocked);
-      // Long-session sampling: per-interval delta every 5min so main-thread
-      // drift is visible across a multi-hour session. Reset each tick.
+    // Performance tracking is DEBUG-only. Normal sessions install no observer/timer.
+    if (DEBUG) {
+      startLongTaskObserver();
       perfReset();
-      // Long-session sampling is DEBUG-only: without it a normal multi-hour session
-      // doesn't accrue a log line every 5 min. Flip DCMod.debug(true) to sample.
-      if (DEBUG) {
+      setTimeout(() => {
+        log("perf baseline " + JSON.stringify(perfSnapshot()) + " noTrack=" + _noTrack + " telBlocked=" + _telBlocked);
+        perfReset();
         if (_perfInterval) clearInterval(_perfInterval);
         _perfInterval = setInterval(() => {
           log("perf interval " + JSON.stringify(perfSnapshot()) + " noTrack=" + _noTrack + " telBlocked=" + _telBlocked);
           perfReset();
         }, _PERF_INTERVAL_MS);
-      }
-    }, 30000);
+      }, 30000);
+    }
   }
 
   // Manual diagnostic — run DCMod.diag() in the console.

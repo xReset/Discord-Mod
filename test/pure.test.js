@@ -214,11 +214,32 @@ test("channel retain warm-fetch on CHANNEL_SELECT", () => {
   assert.ok(SRC.includes("retain(on)"), "DCMod.retain API");
 });
 
-test("media warmup preconnects GIF CDN and skips active/WebRTC video", () => {
+test("media warmup preconnects GIF CDN without touching video loads", () => {
   assert.ok(SRC.includes('_preconnectMedia("https://static.klipy.com")'), "GIF CDN must preconnect at boot");
-  assert.ok(SRC.includes('video.preload = "auto"'), "attachment videos must buffer before playback");
-  assert.ok(SRC.includes("video.srcObject"), "voice/camera/stream videos must stay untouched");
-  assert.ok(SRC.includes("video.readyState !== HTMLMediaElement.HAVE_NOTHING"), "active loads must stay untouched");
-  assert.ok(SRC.includes('addEventListener("pointerover"'), "hover must warm attachments");
-  assert.ok(!SRC.includes('addEventListener("play", (e) => _warmAttachmentVideo'), "play must not restart media");
+  assert.ok(!SRC.includes('video.preload = "auto"'), "mod must not restart or eagerly buffer video");
+  assert.ok(!SRC.includes("_warmAttachmentVideo"), "video warmup handler must stay removed");
+});
+
+test("edit history caps revisions per message", () => {
+  assert.ok(SRC.includes("const EDIT_REVISIONS_CAP = 10"), "revision cap missing");
+  assert.ok(SRC.includes("arr.length > EDIT_REVISIONS_CAP"), "revision eviction missing");
+});
+
+test("normal sessions do not start performance tracking", () => {
+  assert.match(SRC, /if \(DEBUG\) \{\r?\n\s+startLongTaskObserver\(\);/, "observer must be DEBUG-only at boot");
+  assert.ok(SRC.includes("stopLongTaskObserver();"), "bench must stop observer");
+  assert.ok(SRC.includes("_measuring = false;"), "bench must stop hot-path timing");
+});
+
+test("mutation observer does not rescan every tracked deletion", () => {
+  const start = SRC.indexOf("function scheduleApply(mutations)");
+  const end = SRC.indexOf("function ensureObserver()", start);
+  const body = SRC.slice(start, end);
+  assert.ok(!body.includes("applyAll()"), "each DOM change must not rescan all tracked messages");
+  assert.ok(body.includes('node.closest("li[id]")'), "nested message mounts must still resolve their row");
+});
+
+test("dispatcher boot retries transient scan failures", () => {
+  assert.ok(SRC.includes('warn("dispatcher scan error"'), "dispatcher scan must not kill boot");
+  assert.ok(SRC.includes("if (!dispatcherReady)"), "failed scan must stay on retry path");
 });
