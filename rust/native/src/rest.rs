@@ -343,6 +343,7 @@ pub async fn run_rest(
                     .map_err(|e| e.to_string())?;
                 }
                 Cmd::Image(_) | Cmd::CopyImageUrl { .. } => unreachable!(),
+                _ => {}
             }
             Ok(())
         }

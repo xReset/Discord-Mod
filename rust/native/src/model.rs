@@ -136,6 +136,54 @@ pub struct Section {
 }
 
 #[derive(Debug, Clone)]
+pub struct GuildEmoji {
+    pub id: String,
+    pub name: String,
+    pub animated: bool,
+}
+
+impl GuildEmoji {
+    pub fn url(&self, size: u32) -> String {
+        emoji_url(&self.id, size)
+    }
+
+    pub fn markdown_tag(&self) -> String {
+        if self.animated {
+            format!("<a:{}:{}>", self.name, self.id)
+        } else {
+            format!("<:{}:{}>", self.name, self.id)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GuildFolder {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub color: Option<u32>,
+    pub guild_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FavoriteGif {
+    pub url: String,
+    pub src: String,
+    pub format: u32, // 1 = IMAGE, 2 = VIDEO
+    pub width: u32,
+    pub height: u32,
+    pub order: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct GifSearchItem {
+    pub url: String,
+    pub preview_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub title: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct Guild {
     pub id: String,
     pub name: String,
@@ -143,6 +191,7 @@ pub struct Guild {
     pub sections: Vec<Section>,
     pub roles: HashMap<String, RoleInfo>,
     pub members: HashMap<String, MemberInfo>,
+    pub emojis: Vec<GuildEmoji>,
     pub unread: bool,
     pub mention_count: u32,
 }
@@ -202,6 +251,7 @@ pub struct Embed {
     pub image_url: Option<String>,
     pub image_size: Option<(u32, u32)>,
     pub thumbnail_url: Option<String>,
+    pub video_url: Option<String>,
     pub footer_text: Option<String>,
     pub timestamp: Option<String>,
     pub fields: Vec<EmbedField>,
@@ -323,8 +373,16 @@ pub struct Settings {
     pub compact_mode: bool,
     pub ui_scale: f32,
     pub collapsed_categories: HashSet<String>,
+    pub collapsed_folders: HashSet<String>,
     pub last_guild: Option<String>,
     pub last_channel: Option<String>,
+    pub voice_input_device: Option<String>,
+    pub voice_output_device: Option<String>,
+    pub voice_input_gain: f32,
+    pub voice_output_volume: f32,
+    pub voice_vad_threshold: f32,
+    pub voice_user_volumes: HashMap<String, f32>,
+    pub voice_user_muted: HashSet<String>,
 }
 
 impl Default for Settings {
@@ -339,9 +397,98 @@ impl Default for Settings {
             compact_mode: false,
             ui_scale: 1.15,
             collapsed_categories: HashSet::new(),
+            collapsed_folders: HashSet::new(),
             last_guild: None,
             last_channel: None,
+            voice_input_device: None,
+            voice_output_device: None,
+            voice_input_gain: 1.0,
+            voice_output_volume: 1.0,
+            voice_vad_threshold: 0.015,
+            voice_user_volumes: HashMap::new(),
+            voice_user_muted: HashSet::new(),
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VoiceMemberState {
+    pub user_id: String,
+    pub guild_id: Option<String>,
+    pub channel_id: String,
+    pub session_id: String,
+    pub self_mute: bool,
+    pub self_deaf: bool,
+    pub mute: bool,
+    pub deaf: bool,
+    pub suppress: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum VoiceConnectionStatus {
+    #[default]
+    Disconnected,
+    Signaling,
+    Connecting,
+    Connected,
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct VoiceServerInfo {
+    pub guild_id: String,
+    pub channel_id: String,
+    pub endpoint: String,
+    pub token: String,
+    pub session_id: String,
+    pub user_id: String,
+}
+
+#[derive(Default)]
+pub struct VoiceState {
+    /// Connected participants grouped by voice `channel_id`.
+    pub members: HashMap<String, Vec<VoiceMemberState>>,
+    pub connected_guild_id: Option<String>,
+    pub connected_channel_id: Option<String>,
+    pub connected_channel_name: Option<String>,
+    pub status: VoiceConnectionStatus,
+    pub self_mute: bool,
+    pub self_deaf: bool,
+    pub input_level: f32,
+    pub speaking_users: HashMap<String, Instant>,
+    pub dave_active: bool,
+    pub dave_privacy_code: Option<String>,
+    pub ping_ms: Option<u32>,
+    pub input_devices: Vec<String>,
+    pub output_devices: Vec<String>,
+    pub pending_session_id: Option<String>,
+    pub pending_server_token: Option<(String, String, String)>, // (guild_id, endpoint, token)
+    pub pending_connect: Option<VoiceServerInfo>,
+    pub pending_disconnect: bool,
+}
+
+impl VoiceState {
+    pub fn is_speaking(&self, user_id: &str) -> bool {
+        self.speaking_users
+            .get(user_id)
+            .is_some_and(|t| t.elapsed().as_millis() < 450)
+    }
+
+    pub fn try_build_connect(&mut self, me_user_id: &str) -> Option<VoiceServerInfo> {
+        let session_id = self.pending_session_id.clone()?;
+        let channel_id = self.connected_channel_id.clone()?;
+        let (guild_id, endpoint, token) = self.pending_server_token.clone()?;
+        if self.connected_guild_id.as_deref() != Some(guild_id.as_str()) {
+            return None;
+        }
+        Some(VoiceServerInfo {
+            guild_id,
+            channel_id,
+            endpoint,
+            token,
+            session_id,
+            user_id: me_user_id.to_string(),
+        })
     }
 }
 
@@ -372,8 +519,10 @@ pub struct State {
     pub status: String,
     pub connected: bool,
     pub me: Option<UserInfo>,
+    pub my_status: PresenceStatus,
     pub active_channel: Option<String>,
     pub guilds: Vec<Guild>,
+    pub guild_folders: Vec<GuildFolder>,
     pub dms: Vec<Chan>,
     pub users: HashMap<String, UserInfo>,
     pub presences: HashMap<String, PresenceStatus>,
@@ -387,6 +536,12 @@ pub struct State {
     pub images: HashMap<String, ImgState>,
     pub toast: Option<(String, Instant)>,
     pub settings: Settings,
+    pub voice: VoiceState,
+    pub favorite_gifs: Vec<FavoriteGif>,
+    pub frecency_proto_raw: Option<Vec<u8>>,
+    pub frecency_loaded: bool,
+    pub gif_results: Vec<GifSearchItem>,
+    pub gif_loading: bool,
 }
 
 impl State {
@@ -417,6 +572,41 @@ impl State {
         }
         None
     }
+}
+
+pub enum GwCmd {
+    UpdateVoiceState {
+        guild_id: Option<String>,
+        channel_id: Option<String>,
+        self_mute: bool,
+        self_deaf: bool,
+    },
+    UpdatePresence {
+        status: String,
+    },
+}
+
+pub enum VoiceCmd {
+    Connect(VoiceServerInfo),
+    Disconnect,
+    SetMute(bool),
+    SetDeaf(bool),
+    SetAudioConfig {
+        input_device: Option<String>,
+        output_device: Option<String>,
+        input_gain: f32,
+        output_volume: f32,
+        vad_threshold: f32,
+    },
+    SetUserVolume {
+        user_id: String,
+        volume: f32,
+    },
+    SetUserLocalMute {
+        user_id: String,
+        muted: bool,
+    },
+    RefreshDevices,
 }
 
 pub enum Cmd {
@@ -451,10 +641,19 @@ pub enum Cmd {
     },
     TriggerTyping(String),
     Image(String),
+    RetryImage(String),
     CopyImageUrl {
         url: String,
         label: String,
     },
+    FetchFrecency,
+    SaveFrecency {
+        favorites: Vec<FavoriteGif>,
+        raw_proto: Option<Vec<u8>>,
+    },
+    SearchGifs(String),
+    TrendingGifs,
+    BackfillGuildIcons,
 }
 
 // --- CDN & link helpers ---

@@ -15,11 +15,15 @@ mod model;
 mod rest;
 mod settings;
 mod theme;
+mod voice;
+mod voice_audio;
+mod voice_crypto;
 
 use eframe::egui;
 use media::{MediaAction, TextureCache};
 use model::{
-    message_link, Chan, Cmd, Msg, PendingUpload, PresenceStatus, ResolveCtx, State,
+    message_link, Chan, ChanKind, Cmd, GwCmd, Msg, PendingUpload, PresenceStatus, ResolveCtx,
+    State, VoiceCmd, VoiceConnectionStatus,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -72,6 +76,8 @@ struct Modals {
 struct App {
     st: Arc<Mutex<State>>,
     cmds: mpsc::UnboundedSender<Cmd>,
+    gw_cmds: mpsc::UnboundedSender<GwCmd>,
+    voice_cmds: mpsc::UnboundedSender<VoiceCmd>,
     tex: TextureCache,
     guild: Option<String>, // None = DMs
     channel: Option<String>,
@@ -92,6 +98,115 @@ struct App {
 }
 
 impl App {
+    fn join_voice_channel(
+        &mut self,
+        st: &mut State,
+        guild_id: String,
+        channel_id: String,
+        channel_name: String,
+    ) {
+        if st.voice.connected_channel_id.as_deref() == Some(channel_id.as_str())
+            && !matches!(
+                st.voice.status,
+                VoiceConnectionStatus::Disconnected | VoiceConnectionStatus::Error(_)
+            )
+        {
+            self.select_channel(st, channel_id);
+            return;
+        }
+        let same_guild = st.voice.connected_guild_id.as_deref() == Some(guild_id.as_str())
+            && st.voice.connected_channel_id.is_some();
+        if !same_guild {
+            st.voice.pending_server_token = None;
+            st.voice.pending_session_id = None;
+        }
+        st.voice.connected_guild_id = Some(guild_id.clone());
+        st.voice.connected_channel_id = Some(channel_id.clone());
+        st.voice.connected_channel_name = Some(channel_name);
+        st.voice.status = VoiceConnectionStatus::Signaling;
+        st.voice.dave_active = false;
+        st.voice.dave_privacy_code = None;
+        st.voice.ping_ms = None;
+        st.voice.pending_disconnect = false;
+        let _ = self.gw_cmds.send(GwCmd::UpdateVoiceState {
+            guild_id: Some(guild_id),
+            channel_id: Some(channel_id),
+            self_mute: st.voice.self_mute,
+            self_deaf: st.voice.self_deaf,
+        });
+    }
+
+    fn disconnect_voice(&mut self, st: &mut State) {
+        let leave_guild = st.voice.connected_guild_id.clone();
+        if leave_guild.is_some() || st.voice.connected_channel_id.is_some() {
+            let _ = self.gw_cmds.send(GwCmd::UpdateVoiceState {
+                guild_id: leave_guild,
+                channel_id: None,
+                self_mute: st.voice.self_mute,
+                self_deaf: st.voice.self_deaf,
+            });
+        }
+        let _ = self.voice_cmds.send(VoiceCmd::Disconnect);
+        st.voice.connected_guild_id = None;
+        st.voice.connected_channel_id = None;
+        st.voice.connected_channel_name = None;
+        st.voice.pending_session_id = None;
+        st.voice.pending_server_token = None;
+        st.voice.pending_connect = None;
+        st.voice.pending_disconnect = false;
+        st.voice.status = VoiceConnectionStatus::Disconnected;
+        st.voice.dave_active = false;
+        st.voice.dave_privacy_code = None;
+        st.voice.ping_ms = None;
+        st.voice.input_level = 0.0;
+        st.voice.speaking_users.clear();
+    }
+
+    fn toggle_voice_mute(&mut self, st: &mut State) {
+        let next = !st.voice.self_mute;
+        st.voice.self_mute = next;
+        if !next && st.voice.self_deaf {
+            st.voice.self_deaf = false;
+            let _ = self.voice_cmds.send(VoiceCmd::SetDeaf(false));
+        }
+        let _ = self.voice_cmds.send(VoiceCmd::SetMute(next));
+        if st.voice.connected_channel_id.is_some() {
+            let _ = self.gw_cmds.send(GwCmd::UpdateVoiceState {
+                guild_id: st.voice.connected_guild_id.clone(),
+                channel_id: st.voice.connected_channel_id.clone(),
+                self_mute: st.voice.self_mute,
+                self_deaf: st.voice.self_deaf,
+            });
+        }
+    }
+
+    fn toggle_voice_deaf(&mut self, st: &mut State) {
+        let next = !st.voice.self_deaf;
+        st.voice.self_deaf = next;
+        if next {
+            st.voice.self_mute = true;
+        }
+        let _ = self.voice_cmds.send(VoiceCmd::SetDeaf(next));
+        if st.voice.connected_channel_id.is_some() {
+            let _ = self.gw_cmds.send(GwCmd::UpdateVoiceState {
+                guild_id: st.voice.connected_guild_id.clone(),
+                channel_id: st.voice.connected_channel_id.clone(),
+                self_mute: st.voice.self_mute,
+                self_deaf: st.voice.self_deaf,
+            });
+        }
+    }
+
+    fn push_voice_audio_config(&self, st: &State) {
+        let _ = self.voice_cmds.send(VoiceCmd::SetAudioConfig {
+            input_device: st.settings.voice_input_device.clone(),
+            output_device: st.settings.voice_output_device.clone(),
+            input_gain: st.settings.voice_input_gain,
+            output_volume: st.settings.voice_output_volume,
+            vad_threshold: st.settings.voice_vad_threshold,
+        });
+    }
+
     fn select_channel(&mut self, st: &mut State, ch_id: String) {
         let already_loaded = st.messages.contains_key(&ch_id);
         self.channel = Some(ch_id.clone());
@@ -388,12 +503,28 @@ impl eframe::App for App {
             }
         }
 
+        // Keep speaking rings animated until they naturally expire.
+        if !st.voice.speaking_users.is_empty() {
+            st.voice
+                .speaking_users
+                .retain(|_, t| t.elapsed().as_millis() < 450);
+            if !st.voice.speaking_users.is_empty() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+
         let mut pick_channel: Option<String> = None;
         let mut pick_guild: Option<Option<String>> = None;
         let mut close_dm_id: Option<String> = None;
         let mut save_settings_flag = false;
         let mut media_actions: Vec<MediaAction> = Vec::new();
         let mut hovered_any_channel = false;
+        let mut join_voice: Option<(String, String, String)> = None;
+        let mut do_disconnect_voice = false;
+        let mut do_toggle_mute = false;
+        let mut do_toggle_deaf = false;
+        let mut voice_cfg_changed = false;
+        let mut refresh_audio_devices = false;
 
         // ===================== TOP BAR (SIDEBAR TOGGLES + CHANNEL HEADER + TOOLS) =====================
         egui::TopBottomPanel::top("top_bar")
@@ -661,7 +792,7 @@ impl eframe::App for App {
                         .inner_margin(egui::Margin::ZERO),
                 )
                 .show(ctx, |ui| {
-                    // Bottom user + status dock.
+                    // Bottom user + status dock (with quick Mute & Deafen toggles).
                     egui::TopBottomPanel::bottom("user_dock")
                         .exact_height(52.0)
                         .frame(
@@ -693,16 +824,19 @@ impl eframe::App for App {
                                 );
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 1.0;
-                                    ui.label(
-                                        egui::RichText::new(&my_name)
-                                            .strong()
-                                            .color(theme::TEXT_PRIMARY)
-                                            .size(13.0),
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&my_name)
+                                                .strong()
+                                                .color(theme::TEXT_PRIMARY)
+                                                .size(12.5),
+                                        )
+                                        .truncate(),
                                     );
                                     let snipe_txt = if st.settings.snipe_enabled {
-                                        "Snipe ON · 0 telemetry"
+                                        "Snipe ON"
                                     } else {
-                                        "Snipe OFF · 0 telemetry"
+                                        "Snipe OFF"
                                     };
                                     ui.label(
                                         egui::RichText::new(snipe_txt)
@@ -715,8 +849,183 @@ impl eframe::App for App {
                                     )
                                     .on_hover_text(&st.status);
                                 });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        let deaf_txt = egui::RichText::new("🎧")
+                                            .size(13.0)
+                                            .color(if st.voice.self_deaf {
+                                                theme::SNIPE_RED
+                                            } else {
+                                                theme::TEXT_PRIMARY
+                                            });
+                                        if ui
+                                            .add(
+                                                egui::Button::new(deaf_txt).fill(
+                                                    if st.voice.self_deaf {
+                                                        theme::SNIPE_RED_BG
+                                                    } else {
+                                                        egui::Color32::TRANSPARENT
+                                                    },
+                                                ),
+                                            )
+                                            .on_hover_text(if st.voice.self_deaf {
+                                                "Undeafen"
+                                            } else {
+                                                "Deafen"
+                                            })
+                                            .clicked()
+                                        {
+                                            do_toggle_deaf = true;
+                                        }
+                                        let mute_icon = if st.voice.self_mute { "🔇" } else { "🎤" };
+                                        let mute_txt = egui::RichText::new(mute_icon)
+                                            .size(13.0)
+                                            .color(if st.voice.self_mute {
+                                                theme::SNIPE_RED
+                                            } else {
+                                                theme::TEXT_PRIMARY
+                                            });
+                                        if ui
+                                            .add(
+                                                egui::Button::new(mute_txt).fill(
+                                                    if st.voice.self_mute {
+                                                        theme::SNIPE_RED_BG
+                                                    } else {
+                                                        egui::Color32::TRANSPARENT
+                                                    },
+                                                ),
+                                            )
+                                            .on_hover_text(if st.voice.self_mute {
+                                                "Unmute"
+                                            } else {
+                                                "Mute"
+                                            })
+                                            .clicked()
+                                        {
+                                            do_toggle_mute = true;
+                                        }
+                                    },
+                                );
                             });
                         });
+
+                    // Active Voice Connection panel docked directly above User Dock.
+                    if st.voice.connected_channel_id.is_some()
+                        || !matches!(st.voice.status, VoiceConnectionStatus::Disconnected)
+                    {
+                        egui::TopBottomPanel::bottom("voice_panel")
+                            .frame(
+                                egui::Frame::new()
+                                    .fill(theme::BG_RAIL)
+                                    .stroke(egui::Stroke::new(1.0, theme::BG_INPUT))
+                                    .inner_margin(egui::Margin::symmetric(8, 6)),
+                            )
+                            .show_inside(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.horizontal(|ui| {
+                                    let (status_txt, status_col, err_tip) = match &st.voice.status {
+                                        VoiceConnectionStatus::Connected => {
+                                            ("Voice Connected", theme::ONLINE, None)
+                                        }
+                                        VoiceConnectionStatus::Connecting => {
+                                            ("Connecting…", theme::IDLE, None)
+                                        }
+                                        VoiceConnectionStatus::Signaling => {
+                                            ("Signaling…", theme::IDLE, None)
+                                        }
+                                        VoiceConnectionStatus::Error(e) => {
+                                            ("Voice Error", theme::SNIPE_RED, Some(e.clone()))
+                                        }
+                                        VoiceConnectionStatus::Disconnected => {
+                                            ("Disconnected", theme::TEXT_MUTED, None)
+                                        }
+                                    };
+                                    let lbl = ui.label(
+                                        egui::RichText::new(status_txt)
+                                            .strong()
+                                            .small()
+                                            .color(status_col),
+                                    );
+                                    if let Some(tip) = err_tip {
+                                        lbl.on_hover_text(tip);
+                                    }
+                                    if let Some(ms) = st.voice.ping_ms {
+                                        ui.label(
+                                            egui::RichText::new(format!("{ms}ms"))
+                                                .small()
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                    }
+                                    if st.voice.dave_active {
+                                        let tip = st
+                                            .voice
+                                            .dave_privacy_code
+                                            .as_deref()
+                                            .map(|c| format!("DAVE E2EE active · Code: {c}"))
+                                            .unwrap_or_else(|| "DAVE End-to-End Encrypted".into());
+                                        ui.label(
+                                            egui::RichText::new("🔒")
+                                                .small()
+                                                .color(theme::ONLINE),
+                                        )
+                                        .on_hover_text(tip);
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("Leave")
+                                                            .small()
+                                                            .strong()
+                                                            .color(theme::TEXT_PRIMARY),
+                                                    )
+                                                    .fill(theme::SNIPE_RED),
+                                                )
+                                                .on_hover_text("Disconnect from voice")
+                                                .clicked()
+                                            {
+                                                do_disconnect_voice = true;
+                                            }
+                                        },
+                                    );
+                                });
+                                if let Some(ch_id) = st.voice.connected_channel_id.clone() {
+                                    let ch_name = st
+                                        .voice
+                                        .connected_channel_name
+                                        .clone()
+                                        .unwrap_or_else(|| ch_id.clone());
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(format!("🔊 {ch_name}"))
+                                                    .small()
+                                                    .color(theme::TEXT_MUTED),
+                                            )
+                                            .frame(false)
+                                            .truncate(),
+                                        )
+                                        .on_hover_text("Open voice text chat")
+                                        .clicked()
+                                    {
+                                        pick_channel = Some(ch_id);
+                                    }
+                                }
+                                draw_mic_meter(
+                                    ui,
+                                    if st.voice.self_mute {
+                                        0.0
+                                    } else {
+                                        st.voice.input_level
+                                    },
+                                    st.settings.voice_vad_threshold,
+                                );
+                            });
+                    }
 
                     // Sidebar top title + quick filter.
                     egui::Frame::new()
@@ -850,23 +1159,147 @@ impl eframe::App for App {
                                                     for c in matching {
                                                         let sel = self.channel.as_deref()
                                                             == Some(&c.id);
+                                                        let voice_connected = st
+                                                            .voice
+                                                            .connected_channel_id
+                                                            .as_deref()
+                                                            == Some(c.id.as_str());
+                                                        let mut open_voice_text = false;
+                                                        let mut ctx_join_voice = false;
                                                         let resp = draw_guild_channel_row(
                                                             ui,
                                                             c,
                                                             sel,
+                                                            voice_connected,
+                                                            &mut open_voice_text,
+                                                            &mut ctx_join_voice,
                                                             &mut media_actions,
                                                         );
-                                                        if resp.clicked() && c.kind.is_text_readable()
+                                                        if open_voice_text {
+                                                            pick_channel = Some(c.id.clone());
+                                                        } else if ctx_join_voice
+                                                            || (resp.clicked()
+                                                                && c.kind == ChanKind::Voice)
+                                                        {
+                                                            join_voice = Some((
+                                                                gid.clone(),
+                                                                c.id.clone(),
+                                                                c.name.clone(),
+                                                            ));
+                                                        } else if resp.clicked()
+                                                            && c.kind.is_text_readable()
                                                         {
                                                             pick_channel = Some(c.id.clone());
                                                         }
-                                                        if resp.hovered() && c.kind.is_text_readable()
+                                                        if resp.hovered()
+                                                            && c.kind.is_text_readable()
                                                         {
                                                             hovered_any_channel = true;
                                                             track_hover_prefetch(
                                                                 &mut self.hover_prefetch,
                                                                 &c.id,
                                                             );
+                                                        }
+                                                        if c.kind == ChanKind::Voice {
+                                                            if let Some(vmembers) =
+                                                                st.voice.members.get(&c.id)
+                                                            {
+                                                                for vm in vmembers {
+                                                                    let u =
+                                                                        st.users.get(&vm.user_id);
+                                                                    let gm =
+                                                                        g.members.get(&vm.user_id);
+                                                                    let name = gm
+                                                                        .and_then(|m| {
+                                                                            m.nick.as_deref()
+                                                                        })
+                                                                        .filter(|s| !s.is_empty())
+                                                                        .or_else(|| {
+                                                                            u.map(|u| {
+                                                                                u.display_name()
+                                                                            })
+                                                                        })
+                                                                        .unwrap_or(&vm.user_id);
+                                                                    let srv_av = gm.and_then(|m| {
+                                                                        model::server_avatar_url_sized(
+                                                                            gid,
+                                                                            &vm.user_id,
+                                                                            m.guild_avatar_hash
+                                                                                .as_deref(),
+                                                                            64,
+                                                                        )
+                                                                    });
+                                                                    let glob_av = u.and_then(|u| {
+                                                                        u.avatar_url(64)
+                                                                    });
+                                                                    let av_url = srv_av
+                                                                        .as_deref()
+                                                                        .or(glob_av.as_deref());
+                                                                    let speaking = st
+                                                                        .voice
+                                                                        .is_speaking(&vm.user_id);
+                                                                    ui.horizontal(|ui| {
+                                                                        ui.add_space(20.0);
+                                                                        let av_resp =
+                                                                            media::draw_avatar(
+                                                                                ui,
+                                                                                ctx,
+                                                                                &mut self.tex,
+                                                                                &st.images,
+                                                                                &self.cmds,
+                                                                                av_url,
+                                                                                name,
+                                                                                20.0,
+                                                                                None,
+                                                                            );
+                                                                        if speaking {
+                                                                            ui.painter()
+                                                                                .circle_stroke(
+                                                                                    av_resp
+                                                                                        .rect
+                                                                                        .center(),
+                                                                                    11.0,
+                                                                                    egui::Stroke::new(
+                                                                                        2.0,
+                                                                                        theme::ONLINE,
+                                                                                    ),
+                                                                                );
+                                                                        }
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                egui::RichText::new(
+                                                                                    name,
+                                                                                )
+                                                                                .small()
+                                                                                .color(if speaking {
+                                                                                    theme::TEXT_PRIMARY
+                                                                                } else {
+                                                                                    theme::TEXT_MUTED
+                                                                                }),
+                                                                            )
+                                                                            .truncate(),
+                                                                        );
+                                                                        if vm.self_mute || vm.mute {
+                                                                            ui.label(
+                                                                                egui::RichText::new("🔇")
+                                                                                    .small()
+                                                                                    .color(
+                                                                                        theme::SNIPE_RED,
+                                                                                    ),
+                                                                            );
+                                                                        }
+                                                                        if vm.self_deaf || vm.deaf {
+                                                                            ui.label(
+                                                                                egui::RichText::new("🎧")
+                                                                                    .small()
+                                                                                    .color(
+                                                                                        theme::SNIPE_RED,
+                                                                                    ),
+                                                                            );
+                                                                        }
+                                                                    });
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -1843,99 +2276,233 @@ impl eframe::App for App {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
+                .default_width(440.0)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.label(
-                        egui::RichText::new("Snipe & Customizations")
-                            .strong()
-                            .color(theme::TEXT_PRIMARY),
-                    );
-                    if ui
-                        .checkbox(
-                            &mut st.settings.snipe_enabled,
-                            "Deleted-message viewer (keep deleted messages in red)",
-                        )
-                        .changed()
-                    {
-                        save_settings_flag = true;
-                    }
-                    if ui
-                        .checkbox(
-                            &mut st.settings.ghost_ping_enabled,
-                            "Ghost-ping highlight (paint deleted @mentions orange)",
-                        )
-                        .changed()
-                    {
-                        save_settings_flag = true;
-                    }
-                    if ui
-                        .checkbox(
-                            &mut st.settings.hover_prefetch,
-                            "Hover-prefetch channels (~150ms hover warms cache)",
-                        )
-                        .changed()
-                    {
-                        save_settings_flag = true;
-                    }
-                    if ui.button("Clear all sniped (red) messages now").clicked() {
-                        for list in st.messages.values_mut() {
-                            list.retain(|m| !m.deleted);
+                    egui::ScrollArea::vertical().max_height(540.0).show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("Voice & Audio (DAVE E2EE)")
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        let in_label = st
+                            .settings
+                            .voice_input_device
+                            .as_deref()
+                            .unwrap_or("System Default")
+                            .to_string();
+                        egui::ComboBox::from_label("Input Device")
+                            .selected_text(truncate_chars(&in_label, 34))
+                            .width(240.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        st.settings.voice_input_device.is_none(),
+                                        "System Default",
+                                    )
+                                    .clicked()
+                                {
+                                    st.settings.voice_input_device = None;
+                                    save_settings_flag = true;
+                                    voice_cfg_changed = true;
+                                }
+                                let devs = st.voice.input_devices.clone();
+                                for dev in devs {
+                                    let sel = st.settings.voice_input_device.as_deref()
+                                        == Some(dev.as_str());
+                                    if ui.selectable_label(sel, &dev).clicked() {
+                                        st.settings.voice_input_device = Some(dev);
+                                        save_settings_flag = true;
+                                        voice_cfg_changed = true;
+                                    }
+                                }
+                            });
+                        let out_label = st
+                            .settings
+                            .voice_output_device
+                            .as_deref()
+                            .unwrap_or("System Default")
+                            .to_string();
+                        egui::ComboBox::from_label("Output Device")
+                            .selected_text(truncate_chars(&out_label, 34))
+                            .width(240.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        st.settings.voice_output_device.is_none(),
+                                        "System Default",
+                                    )
+                                    .clicked()
+                                {
+                                    st.settings.voice_output_device = None;
+                                    save_settings_flag = true;
+                                    voice_cfg_changed = true;
+                                }
+                                let devs = st.voice.output_devices.clone();
+                                for dev in devs {
+                                    let sel = st.settings.voice_output_device.as_deref()
+                                        == Some(dev.as_str());
+                                    if ui.selectable_label(sel, &dev).clicked() {
+                                        st.settings.voice_output_device = Some(dev);
+                                        save_settings_flag = true;
+                                        voice_cfg_changed = true;
+                                    }
+                                }
+                            });
+                        if ui.button("Refresh Audio Devices").clicked() {
+                            refresh_audio_devices = true;
                         }
-                        st.set_toast("Cleared all sniped messages");
-                    }
-                    ui.separator();
-                    ui.label(
-                        egui::RichText::new("Layout & Sidebars")
-                            .strong()
-                            .color(theme::TEXT_PRIMARY),
-                    );
-                    if ui
-                        .checkbox(&mut st.settings.show_guilds, "Show Servers rail (Ctrl+1)")
-                        .changed()
-                    {
-                        save_settings_flag = true;
-                    }
-                    if ui
-                        .checkbox(
-                            &mut st.settings.show_channels,
-                            "Show Channels sidebar (Ctrl+2)",
-                        )
-                        .changed()
-                    {
-                        save_settings_flag = true;
-                    }
-                    if ui
-                        .checkbox(
-                            &mut st.settings.show_members,
-                            "Show Members sidebar (Ctrl+3)",
-                        )
-                        .changed()
-                    {
-                        save_settings_flag = true;
-                    }
-                    if ui
-                        .checkbox(&mut st.settings.compact_mode, "Compact message layout")
-                        .changed()
-                    {
-                        save_settings_flag = true;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label("UI Scale:");
+                        ui.horizontal(|ui| {
+                            ui.label("Mic Gain:");
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut st.settings.voice_input_gain, 0.0..=2.0)
+                                        .step_by(0.05),
+                                )
+                                .changed()
+                            {
+                                save_settings_flag = true;
+                                voice_cfg_changed = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Output Volume:");
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut st.settings.voice_output_volume,
+                                        0.0..=2.0,
+                                    )
+                                    .step_by(0.05),
+                                )
+                                .changed()
+                            {
+                                save_settings_flag = true;
+                                voice_cfg_changed = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Voice Threshold:");
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut st.settings.voice_vad_threshold,
+                                        0.002..=0.15,
+                                    )
+                                    .step_by(0.002),
+                                )
+                                .changed()
+                            {
+                                save_settings_flag = true;
+                                voice_cfg_changed = true;
+                            }
+                        });
+                        draw_mic_meter(
+                            ui,
+                            if st.voice.self_mute {
+                                0.0
+                            } else {
+                                st.voice.input_level
+                            },
+                            st.settings.voice_vad_threshold,
+                        );
+                        ui.separator();
+
+                        ui.label(
+                            egui::RichText::new("Snipe & Customizations")
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
                         if ui
-                            .add(egui::Slider::new(&mut st.settings.ui_scale, 0.9..=1.6).step_by(0.05))
+                            .checkbox(
+                                &mut st.settings.snipe_enabled,
+                                "Deleted-message viewer (keep deleted messages in red)",
+                            )
                             .changed()
                         {
                             save_settings_flag = true;
                         }
+                        if ui
+                            .checkbox(
+                                &mut st.settings.ghost_ping_enabled,
+                                "Ghost-ping highlight (paint deleted @mentions orange)",
+                            )
+                            .changed()
+                        {
+                            save_settings_flag = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut st.settings.hover_prefetch,
+                                "Hover-prefetch channels (~150ms hover warms cache)",
+                            )
+                            .changed()
+                        {
+                            save_settings_flag = true;
+                        }
+                        if ui.button("Clear all sniped (red) messages now").clicked() {
+                            for list in st.messages.values_mut() {
+                                list.retain(|m| !m.deleted);
+                            }
+                            st.set_toast("Cleared all sniped messages");
+                        }
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("Layout & Sidebars")
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        if ui
+                            .checkbox(&mut st.settings.show_guilds, "Show Servers rail (Ctrl+1)")
+                            .changed()
+                        {
+                            save_settings_flag = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut st.settings.show_channels,
+                                "Show Channels sidebar (Ctrl+2)",
+                            )
+                            .changed()
+                        {
+                            save_settings_flag = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut st.settings.show_members,
+                                "Show Members sidebar (Ctrl+3)",
+                            )
+                            .changed()
+                        {
+                            save_settings_flag = true;
+                        }
+                        if ui
+                            .checkbox(&mut st.settings.compact_mode, "Compact message layout")
+                            .changed()
+                        {
+                            save_settings_flag = true;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("UI Scale:");
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut st.settings.ui_scale, 0.9..=1.6)
+                                        .step_by(0.05),
+                                )
+                                .changed()
+                            {
+                                save_settings_flag = true;
+                            }
+                        });
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(
+                                "Shortcuts: Ctrl+K switcher · Ctrl+F search · Ctrl+1/2/3/\\ sidebars · Shift+RightClick drop sniped",
+                            )
+                            .color(theme::TEXT_MUTED)
+                            .small(),
+                        );
                     });
-                    ui.separator();
-                    ui.label(
-                        egui::RichText::new(
-                            "Shortcuts: Ctrl+K switcher · Ctrl+F search · Ctrl+1/2/3/\\ sidebars · Shift+RightClick drop sniped",
-                        )
-                        .color(theme::TEXT_MUTED)
-                        .small(),
-                    );
                 });
             self.modals.settings = open;
         }
@@ -2197,6 +2764,25 @@ impl eframe::App for App {
         if save_settings_flag {
             let _ = settings::save_settings(&st.settings);
         }
+        if voice_cfg_changed {
+            self.push_voice_audio_config(st);
+        }
+        if refresh_audio_devices {
+            let _ = self.voice_cmds.send(VoiceCmd::RefreshDevices);
+            st.set_toast("Refreshed audio devices");
+        }
+        if do_toggle_mute {
+            self.toggle_voice_mute(st);
+        }
+        if do_toggle_deaf {
+            self.toggle_voice_deaf(st);
+        }
+        if do_disconnect_voice {
+            self.disconnect_voice(st);
+        }
+        if let Some((gid, cid, cname)) = join_voice {
+            self.join_voice_channel(st, gid, cid, cname);
+        }
     }
 }
 
@@ -2364,34 +2950,98 @@ fn draw_dm_row(
     }
 }
 
+fn draw_mic_meter(ui: &mut egui::Ui, level: f32, threshold: f32) {
+    let width = ui.available_width().max(80.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 6.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3.0, theme::BG_INPUT);
+    let norm_lvl = (level * 4.0).clamp(0.0, 1.0);
+    if norm_lvl > 0.005 {
+        let fill_rect = egui::Rect::from_min_max(
+            rect.min,
+            egui::pos2(rect.min.x + rect.width() * norm_lvl, rect.max.y),
+        );
+        let fill_col = if level >= threshold {
+            theme::ONLINE
+        } else {
+            theme::TEXT_MUTED
+        };
+        painter.rect_filled(fill_rect, 3.0, fill_col);
+    }
+    let norm_thr = (threshold * 4.0).clamp(0.02, 0.98);
+    let tx = rect.min.x + rect.width() * norm_thr;
+    painter.line_segment(
+        [egui::pos2(tx, rect.min.y - 1.0), egui::pos2(tx, rect.max.y + 1.0)],
+        egui::Stroke::new(1.5, theme::IDLE),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_guild_channel_row(
     ui: &mut egui::Ui,
     c: &Chan,
     selected: bool,
+    voice_connected: bool,
+    open_voice_text: &mut bool,
+    ctx_join_voice: &mut bool,
     actions: &mut Vec<MediaAction>,
 ) -> egui::Response {
-    let text_color = if selected || c.unread {
+    let is_voice = c.kind == ChanKind::Voice;
+    let text_color = if voice_connected {
+        theme::ONLINE
+    } else if selected || c.unread {
         theme::TEXT_PRIMARY
     } else {
         theme::TEXT_MUTED
     };
     let mut label = egui::RichText::new(format!("{} {}", c.kind.prefix(), c.name)).color(text_color);
-    if c.unread || selected {
+    if c.unread || selected || voice_connected {
         label = label.strong();
     }
+    let right_reserve = if is_voice {
+        26.0
+    } else if c.mention_count > 0 {
+        28.0
+    } else {
+        0.0
+    };
     let resp = ui
         .horizontal(|ui| {
             let btn = ui.add_sized(
-                [(ui.available_width() - if c.mention_count > 0 { 28.0 } else { 0.0 }).max(60.0), 24.0],
-                egui::Button::selectable(selected, label),
+                [(ui.available_width() - right_reserve).max(60.0), 24.0],
+                egui::Button::selectable(selected || voice_connected, label),
             );
-            if c.mention_count > 0 {
+            if is_voice {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("💬").small().color(theme::TEXT_MUTED),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text("Open voice text chat")
+                    .clicked()
+                {
+                    *open_voice_text = true;
+                }
+            } else if c.mention_count > 0 {
                 theme::draw_mention_badge(ui, c.mention_count);
             }
             btn
         })
         .inner;
     resp.context_menu(|ui| {
+        if is_voice {
+            if ui.button("Join Voice").clicked() {
+                *ctx_join_voice = true;
+                ui.close();
+            }
+            if ui.button("Open Voice Text Chat").clicked() {
+                *open_voice_text = true;
+                ui.close();
+            }
+            ui.separator();
+        }
         if ui.button("Copy Channel ID").clicked() {
             actions.push(MediaAction::CopyText {
                 text: c.id.clone(),
@@ -2440,6 +3090,9 @@ fn main() -> eframe::Result {
         ..Default::default()
     }));
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (gw_tx, gw_rx) = mpsc::unbounded_channel();
+    let (voice_tx, voice_rx) = mpsc::unbounded_channel();
+    let voice_tx_app = voice_tx.clone();
     let tok = load_token();
     let st2 = st.clone();
 
@@ -2473,7 +3126,12 @@ fn main() -> eframe::Result {
                                 ctx.clone(),
                                 cmd_rx,
                             ));
-                            gateway::run_gateway(t, st2, ctx).await;
+                            tokio::spawn(voice::run_voice_manager(
+                                st2.clone(),
+                                ctx.clone(),
+                                voice_rx,
+                            ));
+                            gateway::run_gateway(t, st2, ctx, gw_rx, voice_tx).await;
                         });
                     });
                 }
@@ -2482,6 +3140,8 @@ fn main() -> eframe::Result {
             Ok(Box::new(App {
                 st,
                 cmds: cmd_tx,
+                gw_cmds: gw_tx,
+                voice_cmds: voice_tx_app,
                 tex: TextureCache::new(),
                 guild: None,
                 channel: None,

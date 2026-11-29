@@ -17,6 +17,7 @@ Native Rust (`eframe` / `egui`) Discord client. Zero telemetry, low RAM, instant
   - Rich markdown (`**bold**`, `*italic*`, `__underline__`, `~~strike~~`, inline & fenced code blocks, blockquotes, headings, clickable spoilers, clickable links, `<t:unix:style>` timestamps, resolved user/channel/role mentions, custom emoji tags).
   - Inline image attachments (PNG/JPEG/GIF/WebP) with zoomed lightbox modal, non-image file cards, Discord rich embeds, reactions + quick-react bar.
   - Replies, edit/delete own messages (`Up` arrow edits last own message), file picker (`+`) and `Ctrl+V` clipboard image uploads, typing indicators, presence status dots, pins modal, in-channel search (`Ctrl+F`), and Quick Switcher (`Ctrl+K`).
+  - **Voice Channels (DAVE E2EE):** click any `🔊` voice channel to join with Discord Voice Gateway v8, mandatory DAVE MLS end-to-end encryption (`davey`), AEAD `_rtpsize` UDP transport, pure-Rust Opus (`rusty-opus`), and native Windows WASAPI mic/speaker I/O (`cpal`). Shows live voice participants with speaking rings, ping, E2EE lock + privacy code, mute/deafen controls, text-in-voice (`💬`), and device/gain/volume/VAD settings.
   - Persistent settings at `%APPDATA%\dcmod-native\settings.json`.
   - Gateway v9 Resume (`Op 6`), Heartbeat ACK tracking, and exponential backoff; concurrent bounded image fetching.
 

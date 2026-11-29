@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 fn text(v: &Value, key: &str) -> String {
@@ -179,6 +180,7 @@ pub fn parse_msg(v: &Value, st: &State) -> Msg {
                     .zip(e["image"]["height"].as_u64())
                     .map(|(w, h)| (w as u32, h as u32)),
                 thumbnail_url: optional(&e["thumbnail"], "url"),
+                video_url: optional(&e["video"], "url"),
                 footer_text: optional(&e["footer"], "text"),
                 timestamp: optional(e, "timestamp"),
                 kind: text(e, "type"),
@@ -276,6 +278,7 @@ fn build_guild(v: &Value, st: &mut State) -> Guild {
         }],
         roles: HashMap::new(),
         members: HashMap::new(),
+        emojis: Vec::new(),
         unread: false,
         mention_count: 0,
     };
@@ -321,7 +324,111 @@ fn build_guild(v: &Value, st: &mut State) -> Guild {
     for p in array(&v["presences"]) {
         presence(st, p);
     }
+    // Clear stale voice members for this guild before populating fresh voice_states.
+    st.voice.members.retain(|_, list| {
+        list.retain(|m| m.guild_id.as_deref() != Some(id.as_str()));
+        !list.is_empty()
+    });
+    for vs in array(&v["voice_states"]) {
+        apply_voice_state(st, vs, Some(&id), false);
+    }
     g
+}
+
+fn apply_voice_state(
+    st: &mut State,
+    v: &Value,
+    fallback_guild_id: Option<&str>,
+    from_live_event: bool,
+) {
+    let user_id = text(v, "user_id");
+    if user_id.is_empty() {
+        return;
+    }
+    let guild_id = optional(v, "guild_id").or_else(|| fallback_guild_id.map(str::to_owned));
+    if let Some(m_obj) = v.get("member").filter(|m| m.is_object()) {
+        cache_user(st, &m_obj["user"]);
+        if let Some(gid) = &guild_id {
+            if let Some(g) = st.guilds.iter_mut().find(|g| &g.id == gid) {
+                let info = member(m_obj);
+                if !info.user_id.is_empty() {
+                    g.members.entry(info.user_id.clone()).or_insert(info);
+                }
+            }
+        }
+    }
+    let channel_id = optional(v, "channel_id").filter(|s| !s.is_empty());
+
+    // Remove user from any prior voice channel in the same guild (or all channels if DM).
+    st.voice.members.retain(|_, list| {
+        list.retain(|m| !(m.user_id == user_id && (guild_id.is_none() || m.guild_id == guild_id)));
+        !list.is_empty()
+    });
+
+    let self_mute = v["self_mute"].as_bool().unwrap_or(false);
+    let self_deaf = v["self_deaf"].as_bool().unwrap_or(false);
+    let mute = v["mute"].as_bool().unwrap_or(false);
+    let deaf = v["deaf"].as_bool().unwrap_or(false);
+    let suppress = v["suppress"].as_bool().unwrap_or(false);
+    let session_id = text(v, "session_id");
+
+    if let Some(ch_id) = &channel_id {
+        let entry = VoiceMemberState {
+            user_id: user_id.clone(),
+            guild_id: guild_id.clone(),
+            channel_id: ch_id.clone(),
+            session_id: session_id.clone(),
+            self_mute,
+            self_deaf,
+            mute,
+            deaf,
+            suppress,
+        };
+        st.voice.members.entry(ch_id.clone()).or_default().push(entry);
+    }
+
+    // Track our own live voice session state for Voice Gateway handoff.
+    if from_live_event && st.me.as_ref().is_some_and(|me| me.id == user_id) {
+        let me_id = user_id;
+        match channel_id {
+            None => {
+                st.voice.connected_channel_id = None;
+                st.voice.connected_guild_id = None;
+                st.voice.connected_channel_name = None;
+                st.voice.pending_session_id = None;
+                st.voice.pending_server_token = None;
+                st.voice.pending_connect = None;
+                st.voice.pending_disconnect = true;
+                st.voice.status = VoiceConnectionStatus::Disconnected;
+                st.voice.dave_active = false;
+                st.voice.dave_privacy_code = None;
+                st.voice.ping_ms = None;
+            }
+            Some(ch_id) => {
+                let channel_changed =
+                    st.voice.connected_channel_id.as_deref() != Some(ch_id.as_str());
+                let session_changed = !session_id.is_empty()
+                    && st.voice.pending_session_id.as_deref() != Some(session_id.as_str());
+                let awaiting_connect = st.voice.status == VoiceConnectionStatus::Signaling;
+                st.voice.connected_guild_id = guild_id;
+                st.voice.connected_channel_id = Some(ch_id.clone());
+                st.voice.connected_channel_name = st.channel_name(&ch_id);
+                st.voice.self_mute = self_mute;
+                st.voice.self_deaf = self_deaf;
+                if !session_id.is_empty() {
+                    st.voice.pending_session_id = Some(session_id);
+                }
+                if channel_changed || session_changed || awaiting_connect {
+                    if channel_changed {
+                        st.voice.status = VoiceConnectionStatus::Signaling;
+                    }
+                    if let Some(info) = st.voice.try_build_connect(&me_id) {
+                        st.voice.pending_connect = Some(info);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn presence(st: &mut State, v: &Value) {
@@ -444,6 +551,7 @@ pub fn handle_dispatch(st: &mut State, event: &str, d: &Value) {
             st.presences.clear();
             st.guilds.clear();
             st.dms.clear();
+            st.voice.members.clear();
             cache_user(st, &d["user"]);
             for u in array(&d["users"]) {
                 cache_user(st, u);
@@ -741,6 +849,22 @@ pub fn handle_dispatch(st: &mut State, event: &str, d: &Value) {
                 }
             }
         }
+        "VOICE_STATE_UPDATE" => {
+            apply_voice_state(st, d, None, true);
+        }
+        "VOICE_SERVER_UPDATE" => {
+            let guild_id = text(d, "guild_id");
+            let token = text(d, "token");
+            let endpoint = text(d, "endpoint");
+            if !guild_id.is_empty() && !token.is_empty() && !endpoint.is_empty() {
+                st.voice.pending_server_token = Some((guild_id, endpoint, token));
+                if let Some(me_id) = st.me.as_ref().map(|u| u.id.clone()) {
+                    if let Some(info) = st.voice.try_build_connect(&me_id) {
+                        st.voice.pending_connect = Some(info);
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -788,7 +912,13 @@ impl Session {
 }
 
 /// Run the reconnecting Gateway loop. No state lock is held across an await.
-pub async fn run_gateway(token: String, st: Arc<Mutex<State>>, ctx: egui::Context) {
+pub async fn run_gateway(
+    token: String,
+    st: Arc<Mutex<State>>,
+    ctx: egui::Context,
+    mut gw_cmds: mpsc::UnboundedReceiver<GwCmd>,
+    voice_tx: mpsc::UnboundedSender<VoiceCmd>,
+) {
     let mut session = Session::default();
     let mut backoff = 2u64;
     let mut typing_tick = tokio::time::interval(Duration::from_secs(1));
@@ -809,6 +939,25 @@ pub async fn run_gateway(token: String, st: Arc<Mutex<State>>, ctx: egui::Contex
             let hello_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             loop {
                 tokio::select! {
+                    Some(cmd) = gw_cmds.recv(), if authenticated => {
+                        match cmd {
+                            GwCmd::UpdateVoiceState { guild_id, channel_id, self_mute, self_deaf } => {
+                                let payload = json!({
+                                    "op": 4,
+                                    "d": {
+                                        "guild_id": guild_id,
+                                        "channel_id": channel_id,
+                                        "self_mute": self_mute,
+                                        "self_deaf": self_deaf,
+                                    }
+                                });
+                                if ws.send(Message::Text(payload.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            GwCmd::UpdatePresence { .. } => {}
+                        }
+                    }
                     _ = typing_tick.tick() => {
                         let mut state = st.lock().unwrap();
                         let now = Instant::now();
@@ -860,7 +1009,19 @@ pub async fn run_gateway(token: String, st: Arc<Mutex<State>>, ctx: egui::Contex
                                 session.dispatch(&v);
                                 let event = text(&v, "t");
                                 if event == "READY" || event == "RESUMED" { backoff = 2; }
-                                handle_dispatch(&mut st.lock().unwrap(), &event, &v["d"]);
+                                let (connect_info, disconnect_now) = {
+                                    let mut guard = st.lock().unwrap();
+                                    handle_dispatch(&mut guard, &event, &v["d"]);
+                                    let c = guard.voice.pending_connect.take();
+                                    let d = std::mem::take(&mut guard.voice.pending_disconnect);
+                                    (c, d)
+                                };
+                                if disconnect_now {
+                                    let _ = voice_tx.send(VoiceCmd::Disconnect);
+                                }
+                                if let Some(info) = connect_info {
+                                    let _ = voice_tx.send(VoiceCmd::Connect(info));
+                                }
                                 ctx.request_repaint();
                             }
                             Some(1) => {
@@ -1100,5 +1261,62 @@ mod tests {
         assert_eq!(s.url(), "wss://resume.discord.gg/?v=9&encoding=json");
         s.dispatch(&json!({"t":"MESSAGE_CREATE","s":43}));
         assert_eq!(s.seq, Some(43));
+    }
+
+    #[test]
+    fn gateway_voice_signaling() {
+        let mut st = ready();
+        // Other user joins voice channel "v"
+        handle_dispatch(
+            &mut st,
+            "VOICE_STATE_UPDATE",
+            &json!({"guild_id":"g","channel_id":"v","user_id":"u","session_id":"s1","self_mute":true,"self_deaf":false}),
+        );
+        assert_eq!(st.voice.members["v"].len(), 1);
+        assert!(st.voice.members["v"][0].self_mute);
+        assert!(st.voice.pending_connect.is_none());
+
+        // Self initiates join (UI sets signaling state), then VOICE_SERVER_UPDATE arrives before VOICE_STATE_UPDATE
+        st.voice.connected_guild_id = Some("g".into());
+        st.voice.connected_channel_id = Some("v".into());
+        st.voice.status = VoiceConnectionStatus::Signaling;
+        handle_dispatch(
+            &mut st,
+            "VOICE_SERVER_UPDATE",
+            &json!({"guild_id":"g","token":"vtok","endpoint":"us-east.discord.media:443"}),
+        );
+        assert!(st.voice.pending_connect.is_none());
+        handle_dispatch(
+            &mut st,
+            "VOICE_STATE_UPDATE",
+            &json!({"guild_id":"g","channel_id":"v","user_id":"me","session_id":"my_sess","self_mute":false,"self_deaf":false}),
+        );
+        let info = st.voice.pending_connect.take().expect("voice connect info");
+        assert_eq!(info.guild_id, "g");
+        assert_eq!(info.channel_id, "v");
+        assert_eq!(info.session_id, "my_sess");
+        assert_eq!(info.token, "vtok");
+        assert_eq!(info.endpoint, "us-east.discord.media:443");
+        assert_eq!(st.voice.members["v"].len(), 2);
+
+        // Self toggles mute while connected -> must NOT trigger reconnect
+        st.voice.status = VoiceConnectionStatus::Connected;
+        handle_dispatch(
+            &mut st,
+            "VOICE_STATE_UPDATE",
+            &json!({"guild_id":"g","channel_id":"v","user_id":"me","session_id":"my_sess","self_mute":true,"self_deaf":false}),
+        );
+        assert!(st.voice.pending_connect.is_none());
+        assert!(st.voice.self_mute);
+
+        // Self disconnects
+        handle_dispatch(
+            &mut st,
+            "VOICE_STATE_UPDATE",
+            &json!({"guild_id":"g","channel_id":null,"user_id":"me","session_id":"my_sess"}),
+        );
+        assert!(st.voice.pending_disconnect);
+        assert!(st.voice.connected_channel_id.is_none());
+        assert_eq!(st.voice.members["v"].len(), 1);
     }
 }
