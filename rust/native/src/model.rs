@@ -1,4 +1,5 @@
 //! Shared data model, state, commands, and CDN URL helpers for DCMod native v2.
+#![allow(dead_code)]
 
 use eframe::egui;
 use serde::{Deserialize, Serialize};

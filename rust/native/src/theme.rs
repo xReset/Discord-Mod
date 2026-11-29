@@ -33,8 +33,47 @@ pub const OFFLINE: Color32 = Color32::from_rgb(128, 132, 142);
 
 /// Apply the Discord dark theme visuals and scale to the egui context.
 pub fn apply_discord_theme(ctx: &egui::Context, scale: f32) {
-    ctx.set_visuals(egui::Visuals::dark());
-    ctx.set_pixels_per_point(scale.clamp(0.8, 2.0));
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = BG_CHAT;
+    visuals.window_fill = BG_SIDEBAR;
+    visuals.extreme_bg_color = BG_INPUT;
+    visuals.faint_bg_color = BG_HOVER;
+    visuals.override_text_color = Some(TEXT_NORMAL);
+    visuals.hyperlink_color = LINK_BLUE;
+    visuals.selection.bg_fill = BG_SELECTED;
+    visuals.selection.stroke = egui::Stroke::new(1.0, BLURPLE);
+    visuals.window_corner_radius = egui::CornerRadius::same(8);
+    visuals.menu_corner_radius = egui::CornerRadius::same(4);
+    visuals.window_stroke = egui::Stroke::new(1.0, BG_RAIL);
+    for widget in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.corner_radius = egui::CornerRadius::same(4);
+        widget.bg_stroke = egui::Stroke::new(1.0, BG_RAIL);
+        widget.fg_stroke = egui::Stroke::new(1.0, TEXT_NORMAL);
+        widget.expansion = 0.0;
+    }
+    visuals.widgets.noninteractive.bg_fill = BG_CHAT;
+    visuals.widgets.noninteractive.weak_bg_fill = BG_CHAT;
+    visuals.widgets.inactive.bg_fill = BG_INPUT;
+    visuals.widgets.inactive.weak_bg_fill = BG_INPUT;
+    visuals.widgets.hovered.bg_fill = BG_HOVER;
+    visuals.widgets.hovered.weak_bg_fill = BG_HOVER;
+    visuals.widgets.hovered.fg_stroke.color = TEXT_PRIMARY;
+    visuals.widgets.active.bg_fill = BG_SELECTED;
+    visuals.widgets.active.weak_bg_fill = BG_SELECTED;
+    visuals.widgets.active.bg_stroke.color = BLURPLE;
+    visuals.widgets.open = visuals.widgets.active;
+    ctx.set_visuals(visuals);
+    ctx.set_pixels_per_point(if scale.is_finite() {
+        scale.clamp(0.8, 2.0)
+    } else {
+        1.0
+    });
 }
 
 pub fn presence_color(status: PresenceStatus) -> Color32 {
@@ -56,6 +95,28 @@ pub fn paint_status_dot(
 ) {
     painter.circle_filled(center, radius + 1.5, border_bg);
     painter.circle_filled(center, radius, presence_color(status));
+    match status {
+        PresenceStatus::Idle => {
+            painter.circle_filled(
+                center + egui::vec2(-radius * 0.35, -radius * 0.35),
+                radius * 0.8,
+                border_bg,
+            );
+        }
+        PresenceStatus::Dnd => {
+            painter.line_segment(
+                [
+                    center - egui::vec2(radius * 0.55, 0.0),
+                    center + egui::vec2(radius * 0.55, 0.0),
+                ],
+                egui::Stroke::new(radius * 0.35, border_bg),
+            );
+        }
+        PresenceStatus::Offline => {
+            painter.circle_filled(center, radius * 0.55, border_bg);
+        }
+        PresenceStatus::Online => {}
+    }
 }
 
 /// Paint a red unread mention count pill (e.g. `3`).
@@ -63,12 +124,128 @@ pub fn draw_mention_badge(ui: &mut egui::Ui, count: u32) {
     if count == 0 {
         return;
     }
-    let text = if count > 99 { "99+".to_string() } else { count.to_string() };
-    ui.label(egui::RichText::new(text).color(SNIPE_RED).small().strong());
+    let text = if count > 99 {
+        "99+".to_string()
+    } else {
+        count.to_string()
+    };
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text, egui::FontId::proportional(11.0), Color32::WHITE);
+    let size = egui::vec2((galley.size().x + 10.0).max(16.0), 16.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect_filled(rect, 8, SNIPE_RED);
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, Color32::WHITE);
 }
 
 /// Draw a horizontal date divider (`─── November 29, 2026 ───`).
 pub fn draw_date_divider(ui: &mut egui::Ui, label: &str) {
-    ui.separator();
-    ui.label(egui::RichText::new(label).color(TEXT_MUTED).small());
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::proportional(12.0),
+        TEXT_MUTED,
+    );
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), galley.size().y + 16.0),
+        egui::Sense::hover(),
+    );
+    let center = rect.center();
+    let half_label = galley.size().x * 0.5;
+    let stroke = egui::Stroke::new(1.0, BG_SELECTED);
+    if half_label + 8.0 < rect.width() * 0.5 {
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.left(), center.y),
+                egui::pos2(center.x - half_label - 8.0, center.y),
+            ],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [
+                egui::pos2(center.x + half_label + 8.0, center.y),
+                egui::pos2(rect.right(), center.y),
+            ],
+            stroke,
+        );
+    }
+    ui.painter()
+        .galley(center - galley.size() * 0.5, galley, TEXT_MUTED);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discord_visuals_and_scale_are_applied() {
+        let ctx = egui::Context::default();
+        for (requested, expected) in [(0.1, 0.8), (1.25, 1.25), (4.0, 2.0), (f32::NAN, 1.0)] {
+            apply_discord_theme(&ctx, requested);
+            let _ = ctx.run(egui::RawInput::default(), |_| {});
+            assert_eq!(ctx.pixels_per_point(), expected);
+        }
+        let style = ctx.style();
+        let visuals = &style.visuals;
+        assert!(visuals.dark_mode);
+        assert_eq!(visuals.panel_fill, BG_CHAT);
+        assert_eq!(visuals.window_fill, BG_SIDEBAR);
+        assert_eq!(visuals.extreme_bg_color, BG_INPUT);
+        assert_eq!(visuals.faint_bg_color, BG_HOVER);
+        assert_eq!(visuals.selection.bg_fill, BG_SELECTED);
+        assert_eq!(visuals.selection.stroke.color, BLURPLE);
+        assert_eq!(visuals.widgets.hovered.bg_fill, BG_HOVER);
+        assert_eq!(visuals.widgets.active.bg_fill, BG_SELECTED);
+    }
+
+    #[test]
+    fn accents_paint_badge_divider_and_presence_details() {
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let cursor = ui.cursor();
+                draw_mention_badge(ui, 0);
+                assert_eq!(ui.cursor(), cursor);
+                draw_mention_badge(ui, 123);
+                draw_date_divider(ui, "November 29, 2026");
+                for (index, status) in [
+                    PresenceStatus::Online,
+                    PresenceStatus::Idle,
+                    PresenceStatus::Dnd,
+                    PresenceStatus::Offline,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    paint_status_dot(
+                        ui.painter(),
+                        egui::pos2(20.0 + index as f32 * 20.0, 100.0),
+                        5.0,
+                        status,
+                        BG_CHAT,
+                    );
+                }
+            });
+        });
+        let shapes: Vec<_> = output.shapes.iter().map(|shape| &shape.shape).collect();
+        assert!(shapes
+            .iter()
+            .any(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == SNIPE_RED)));
+        assert!(shapes
+            .iter()
+            .any(|shape| matches!(shape, egui::Shape::Text(text) if text.galley.text() == "99+")));
+        assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(text) if text.galley.text() == "November 29, 2026")));
+        assert_eq!(
+            shapes
+                .iter()
+                .filter(|shape| matches!(shape, egui::Shape::LineSegment { .. }))
+                .count(),
+            3
+        );
+        for color in [ONLINE, IDLE, DND, OFFLINE] {
+            assert!(shapes
+                .iter()
+                .any(|shape| matches!(shape, egui::Shape::Circle(circle) if circle.fill == color)));
+        }
+    }
 }
