@@ -1,9 +1,16 @@
 #![windows_subsystem = "windows"]
-//! O2: native Rust Discord client (egui). Text chat only: guilds, channels, DMs,
-//! history, send, and deleted-message retention (snipe). Sends no telemetry.
-//!
+#![allow(dead_code)]
+//! DCMod Native v2: native Rust Discord client (egui).
 //! Token: env DCMOD_TOKEN, else Windows Credential Manager (service "dcmod", user "token").
 //! Set it with rust\set-token.ps1. Never committed, never logged.
+
+mod gateway;
+mod markdown;
+mod media;
+mod model;
+mod rest;
+mod settings;
+mod theme;
 
 use eframe::egui;
 use futures_util::{SinkExt, StreamExt};
