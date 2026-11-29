@@ -17,8 +17,11 @@ Native Rust (`eframe` / `egui`) Discord client. Zero telemetry, low RAM, instant
   - Rich markdown (`**bold**`, `*italic*`, `__underline__`, `~~strike~~`, inline & fenced code blocks, blockquotes, headings, clickable spoilers, clickable links, `<t:unix:style>` timestamps, resolved user/channel/role mentions, custom emoji tags).
   - Inline image attachments (PNG/JPEG/GIF/WebP) with zoomed lightbox modal, non-image file cards, Discord rich embeds, reactions + quick-react bar.
   - Replies, edit/delete own messages (`Up` arrow edits last own message), file picker (`+`) and `Ctrl+V` clipboard image uploads, typing indicators, presence status dots, pins modal, in-channel search (`Ctrl+F`), and Quick Switcher (`Ctrl+K`).
-  - **Voice Channels (DAVE E2EE):** click any `🔊` voice channel to join with Discord Voice Gateway v8, mandatory DAVE MLS end-to-end encryption (`davey`), AEAD `_rtpsize` UDP transport, pure-Rust Opus (`rusty-opus`), and native Windows WASAPI mic/speaker I/O (`cpal`). Shows live voice participants with speaking rings, ping, E2EE lock + privacy code, mute/deafen controls, text-in-voice (`💬`), and device/gain/volume/VAD settings.
-  - Persistent settings at `%APPDATA%\dcmod-native\settings.json`.
+  - **Voice Channels (DAVE E2EE):** click any `🔊` voice channel to join with Discord Voice Gateway v8, mandatory DAVE MLS end-to-end encryption (`davey`), AEAD `_rtpsize` UDP transport, pure-Rust Opus (`rusty-opus`), and native Windows WASAPI mic/speaker I/O (`cpal`). Shows live voice participants with speaking rings, ping, E2EE lock + privacy code, mute/deafen controls, text-in-voice (`💬`), **right-click per-user 0–200% volume sliders & local mute** (saved per user), and device/gain/volume/VAD settings.
+  - **Favorited GIFs & GIF Picker (`GIF`):** syncs Discord `settings-proto/2` FrecencyUserSettings protobuf so your favorited GIFs load automatically, star/unstar GIFs directly on chat cards or in Tenor search/trending, and send with one click.
+  - **Emoji Picker (`😊`):** standard emojis plus searchable custom server emojis.
+  - **Servers & Navigation:** collapsible guild folders, pinned server icon texture cache (1024-entry LRU + REST icon backfill + `.png`/`.webp`/`.gif` CDN retry), voice `🔊` badge on active server, Mark Server/Channel as Read, floating message hover quick-actions (`👍`, `😂`, `↩`, edit/delete), and clickable Online/Idle/DND/Invisible status switcher.
+  - Persistent settings at `%APPDATA%\dcmod-native\settings.json` and diagnostic logs at `%APPDATA%\dcmod-native\dcmod.log` (accessible from Settings -> Diagnostics & Logs).
   - Gateway v9 Resume (`Op 6`), Heartbeat ACK tracking, and exponential backoff; concurrent bounded image fetching.
 
 ## Token & Run

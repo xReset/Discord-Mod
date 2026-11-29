@@ -17,6 +17,12 @@ pub enum MediaAction {
         title: String,
     },
     OpenUrl(String),
+    FavoriteGif {
+        url: String,
+        src: String,
+        width: u32,
+        height: u32,
+    },
     CopyImage {
         url: String,
         label: String,
@@ -37,6 +43,7 @@ pub enum MediaAction {
 pub struct TextureCache {
     textures: HashMap<String, egui::TextureHandle>,
     requested: HashSet<String>,
+    pinned: HashSet<String>,
     order: Vec<String>,
 }
 
@@ -53,14 +60,40 @@ impl TextureCache {
         images: &HashMap<String, ImgState>,
         cmds: &mpsc::UnboundedSender<Cmd>,
     ) -> Option<egui::TextureId> {
+        self.get_or_request_pinned(ctx, url, images, cmds, false)
+    }
+
+    /// Pin server icons permanently; hits move to the most recently used end.
+    pub fn get_or_request_pinned(
+        &mut self,
+        ctx: &egui::Context,
+        url: &str,
+        images: &HashMap<String, ImgState>,
+        cmds: &mpsc::UnboundedSender<Cmd>,
+        pinned: bool,
+    ) -> Option<egui::TextureId> {
+        if pinned {
+            self.pinned.insert(url.to_owned());
+        }
         if let Some(h) = self.textures.get(url) {
-            return Some(h.id());
+            let id = h.id();
+            self.order.retain(|entry| entry != url);
+            self.order.push(url.to_owned());
+            return Some(id);
         }
         if let Some(ImgState::Ready(ci)) = images.get(url) {
             let h = ctx.load_texture(url, ci.clone(), egui::TextureOptions::LINEAR);
             let id = h.id();
-            if self.textures.len() >= 240 {
-                let oldest = self.order.remove(0);
+            while self.textures.len() >= 1024 {
+                let Some(index) = self
+                    .order
+                    .iter()
+                    .position(|entry| !self.pinned.contains(entry))
+                else {
+                    // Keep the bound even when every resident texture is pinned.
+                    return None;
+                };
+                let oldest = self.order.remove(index);
                 self.textures.remove(&oldest);
                 self.requested.remove(&oldest);
             }
@@ -74,9 +107,31 @@ impl TextureCache {
         None
     }
 
+    pub fn retry_url(&mut self, url: &str) {
+        self.requested.remove(url);
+    }
+
     pub fn image_size(&self, url: &str) -> Option<egui::Vec2> {
         self.textures.get(url).map(|h| h.size_vec2())
     }
+}
+
+/// Draw a server icon whose texture survives cache eviction.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_server_icon(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    cache: &mut TextureCache,
+    images: &HashMap<String, ImgState>,
+    cmds: &mpsc::UnboundedSender<Cmd>,
+    url: Option<&str>,
+    fallback_text: &str,
+    size: f32,
+) -> egui::Response {
+    if let Some(url) = url {
+        cache.get_or_request_pinned(ctx, url, images, cmds, true);
+    }
+    draw_avatar(ui, ctx, cache, images, cmds, url, fallback_text, size, None)
 }
 
 /// Draw a circular avatar/icon with initials fallback and optional presence dot.
@@ -199,6 +254,35 @@ pub fn draw_embeds(
 ) {
     for (index, e) in embeds.iter().enumerate() {
         ui.push_id(index, |ui| {
+            if e.kind == "gifv" {
+                if let Some(src) = e.thumbnail_url.as_deref().or(e.image_url.as_deref()) {
+                    inline_image(
+                        ui,
+                        ctx,
+                        cache,
+                        images,
+                        cmds,
+                        src,
+                        "GIF",
+                        e.image_size,
+                        egui::vec2(400.0, 300.0),
+                        actions,
+                    );
+                    if ui.small_button("★").on_hover_text("Favorite GIF").clicked() {
+                        let (width, height) = e
+                            .image_size
+                            .or_else(|| cache.image_size(src).map(|s| (s.x as u32, s.y as u32)))
+                            .unwrap_or((0, 0));
+                        actions.push(MediaAction::FavoriteGif {
+                            url: e.url.as_deref().unwrap_or(src).to_owned(),
+                            src: src.to_owned(),
+                            width,
+                            height,
+                        });
+                    }
+                }
+                return;
+            }
             let frame = egui::Frame::new()
                 .fill(theme::BG_EMBED)
                 .corner_radius(4)
@@ -594,7 +678,11 @@ mod tests {
         cache.get_or_request(&ctx, "missing", &images, &tx);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Image(_))));
         assert!(rx.try_recv().is_err());
-        for n in 0..241 {
+        images.insert("missing".into(), ImgState::Failed);
+        cache.retry_url("missing");
+        cache.get_or_request(&ctx, "missing", &images, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Image(url)) if url == "missing"));
+        for n in 0..1025 {
             let url = n.to_string();
             images.insert(
                 url.clone(),
@@ -602,11 +690,123 @@ mod tests {
             );
             assert!(cache.get_or_request(&ctx, &url, &images, &tx).is_some());
         }
-        assert_eq!(cache.textures.len(), 240);
+        assert_eq!(cache.textures.len(), 1024);
         assert!(!cache.textures.contains_key("0"));
-        assert!(cache.textures.contains_key("240"));
+        assert!(cache.textures.contains_key("1024"));
         let id = cache.get_or_request(&ctx, "240", &images, &tx);
         assert_eq!(cache.get_or_request(&ctx, "240", &images, &tx), id);
+    }
+
+    #[test]
+    fn media_cache_preserves_pinned_and_recently_used_textures() {
+        let ctx = egui::Context::default();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut cache = TextureCache::new();
+        let images: HashMap<_, _> = (0..2050)
+            .map(|n| {
+                (
+                    n.to_string(),
+                    ImgState::Ready(egui::ColorImage::new([1, 1], vec![egui::Color32::WHITE])),
+                )
+            })
+            .collect();
+        // Pin an existing texture, rather than only testing insertion-time pinning.
+        for n in 0..1024 {
+            cache.get_or_request(&ctx, &n.to_string(), &images, &tx);
+        }
+        cache.get_or_request_pinned(&ctx, "0", &images, &tx, true);
+        cache.get_or_request(&ctx, "1", &images, &tx);
+        cache.get_or_request(&ctx, "1024", &images, &tx);
+        cache.get_or_request(&ctx, "1025", &images, &tx);
+        assert_eq!(cache.textures.len(), 1024);
+        assert!(cache.textures.contains_key("0"));
+        assert!(cache.textures.contains_key("1"));
+        assert!(!cache.textures.contains_key("2"));
+        assert!(!cache.textures.contains_key("3"));
+        assert_eq!(cache.order.len(), 1024);
+        for n in 1026..2050 {
+            cache.get_or_request(&ctx, &n.to_string(), &images, &tx);
+        }
+        assert!(cache.textures.contains_key("0"));
+        assert!(!cache.textures.contains_key("1"));
+        assert_eq!(cache.textures.len(), 1024);
+    }
+
+    #[test]
+    fn media_gifv_preview_and_favorite() {
+        for thumbnail in [true, false] {
+            let ctx = egui::Context::default();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut cache = TextureCache::new();
+            let images = HashMap::new();
+            let embed = Embed {
+                kind: "gifv".into(),
+                url: Some("https://example.com/gif".into()),
+                thumbnail_url: thumbnail.then(|| "preview".into()),
+                image_url: Some("image".into()),
+                image_size: Some((320, 180)),
+                title: Some("Rich title should not render".into()),
+                ..Embed::default()
+            };
+            let mut actions = Vec::new();
+            let mut render = |input| {
+                ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        draw_embeds(
+                            ui,
+                            ctx,
+                            &mut cache,
+                            &images,
+                            &tx,
+                            std::slice::from_ref(&embed),
+                            &ResolveCtx::empty(),
+                            &mut actions,
+                        );
+                    });
+                })
+            };
+            let output = render(egui::RawInput::default());
+            let text: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| {
+                    if let egui::epaint::Shape::Text(text) = &shape.shape {
+                        Some(text)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert!(!text
+                .iter()
+                .any(|s| s.galley.text() == "Rich title should not render"));
+            let star = text
+                .iter()
+                .find(|s| s.galley.text() == "★")
+                .expect("favorite button");
+            let pos = star.pos + star.galley.size() / 2.0;
+            for pressed in [true, false] {
+                let _ = render(egui::RawInput {
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::default(),
+                        },
+                    ],
+                    ..egui::RawInput::default()
+                });
+            }
+            assert!(
+                matches!(rx.try_recv(), Ok(Cmd::Image(src)) if src == if thumbnail { "preview" } else { "image" })
+            );
+            assert!(
+                matches!(actions.as_slice(), [MediaAction::FavoriteGif { url, src, width: 320, height: 180 }]
+                if url == "https://example.com/gif" && src == if thumbnail { "preview" } else { "image" })
+            );
+        }
     }
 }
 

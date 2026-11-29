@@ -1,5 +1,6 @@
 //! Discord Voice Gateway v8 + DAVE E2EE (`davey`) + UDP AEAD + Opus (`rusty-opus`) session manager.
 
+use crate::logger;
 use crate::model::{State, VoiceCmd, VoiceConnectionStatus, VoiceServerInfo};
 use crate::voice_audio::{
     list_audio_devices, AudioControl, AudioEngine, PlaybackMixer, DISCORD_CHANNELS,
@@ -31,11 +32,16 @@ pub async fn run_voice_manager(
     ctx: egui::Context,
     mut rx: mpsc::UnboundedReceiver<VoiceCmd>,
 ) {
+    let mixer = Arc::new(Mutex::new(PlaybackMixer::default()));
     let (init_gain, init_vol, init_vad, mut active_in_dev, mut active_out_dev) = {
         let mut s = st.lock().unwrap();
         let (ins, outs) = list_audio_devices();
         s.voice.input_devices = ins;
         s.voice.output_devices = outs;
+        mixer
+            .lock()
+            .unwrap()
+            .load_user_prefs(&s.settings.voice_user_volumes, &s.settings.voice_user_muted);
         (
             s.settings.voice_input_gain,
             s.settings.voice_output_volume,
@@ -74,6 +80,16 @@ pub async fn run_voice_manager(
                 }
                 ctx.request_repaint();
             }
+            VoiceCmd::SetUserVolume { user_id, volume } => {
+                if let Ok(uid) = user_id.parse::<u64>() {
+                    mixer.lock().unwrap().set_user_volume(uid, volume);
+                }
+            }
+            VoiceCmd::SetUserLocalMute { user_id, muted } => {
+                if let Ok(uid) = user_id.parse::<u64>() {
+                    mixer.lock().unwrap().set_user_muted(uid, muted);
+                }
+            }
             VoiceCmd::SetAudioConfig {
                 input_device,
                 output_device,
@@ -95,8 +111,9 @@ pub async fn run_voice_manager(
                         let st2 = st.clone();
                         let ctx2 = ctx.clone();
                         let ctrl2 = control.clone();
+                        let mix2 = mixer.clone();
                         active_task = Some(tokio::spawn(async move {
-                            run_voice_session(info, st2, ctx2, ctrl2).await;
+                            run_voice_session(info, st2, ctx2, ctrl2, mix2).await;
                         }));
                     }
                 }
@@ -106,6 +123,7 @@ pub async fn run_voice_manager(
                     h.abort();
                 }
                 active_info = None;
+                logger::info("voice", "disconnected from voice channel");
                 let mut s = st.lock().unwrap();
                 s.voice.status = VoiceConnectionStatus::Disconnected;
                 s.voice.dave_active = false;
@@ -115,17 +133,21 @@ pub async fn run_voice_manager(
                 s.voice.speaking_users.clear();
                 ctx.request_repaint();
             }
-            VoiceCmd::SetUserVolume { .. } | VoiceCmd::SetUserLocalMute { .. } => {}
             VoiceCmd::Connect(info) => {
                 if let Some(h) = active_task.take() {
                     h.abort();
                 }
+                logger::info(
+                    "voice",
+                    format!("connecting to voice channel {} ({})", info.channel_id, info.endpoint),
+                );
                 active_info = Some(info.clone());
                 let st2 = st.clone();
                 let ctx2 = ctx.clone();
                 let ctrl2 = control.clone();
+                let mix2 = mixer.clone();
                 active_task = Some(tokio::spawn(async move {
-                    run_voice_session(info, st2, ctx2, ctrl2).await;
+                    run_voice_session(info, st2, ctx2, ctrl2, mix2).await;
                 }));
             }
         }
@@ -174,9 +196,11 @@ async fn run_voice_session(
     st: Arc<Mutex<State>>,
     ctx: egui::Context,
     control: Arc<AudioControl>,
+    mixer: Arc<Mutex<PlaybackMixer>>,
 ) {
-    let err = run_voice_session_inner(info, st.clone(), ctx.clone(), control).await;
+    let err = run_voice_session_inner(info, st.clone(), ctx.clone(), control, mixer).await;
     if let Err(msg) = err {
+        logger::error("voice", &msg);
         let mut s = st.lock().unwrap();
         // Only overwrite status if we weren't intentionally disconnected.
         if s.voice.connected_channel_id.is_some() {
@@ -194,6 +218,7 @@ async fn run_voice_session_inner(
     st: Arc<Mutex<State>>,
     ctx: egui::Context,
     control: Arc<AudioControl>,
+    mixer: Arc<Mutex<PlaybackMixer>>,
 ) -> Result<(), String> {
     {
         let mut s = st.lock().unwrap();
@@ -241,7 +266,6 @@ async fn run_voice_session_inner(
         .map_err(|e| format!("Voice identify failed: {e}"))?;
 
     let media = Arc::new(Mutex::new(MediaShared::new(own_user_id, channel_id_u64)));
-    let mixer = Arc::new(Mutex::new(PlaybackMixer::default()));
     let (cap_tx, mut cap_rx) = mpsc::channel(32);
 
     // Start native WASAPI audio engine (mic capture + speaker playback).
@@ -516,6 +540,10 @@ async fn run_voice_session_inner(
                                     s.voice.status = VoiceConnectionStatus::Connected;
                                     s.voice.dave_active = dave_ver > 0;
                                 }
+                                logger::info(
+                                    "voice",
+                                    format!("session ready: mode={} dave_ver={}", mode.as_str(), dave_ver),
+                                );
                                 ctx.request_repaint();
                             }
                             // Op 5: Speaking -> map ssrc -> user_id & flash speaking ring
@@ -527,6 +555,7 @@ async fn run_voice_session_inner(
                                         let mut m = media.lock().unwrap();
                                         m.ssrc_to_user.insert(ssrc, uid_u64);
                                         m.recognized_users.insert(uid_u64);
+                                        mixer.lock().unwrap().set_ssrc_user(ssrc, uid_u64);
                                     }
                                     let speaking_bits = d["speaking"].as_u64().unwrap_or(0);
                                     if speaking_bits != 0 {

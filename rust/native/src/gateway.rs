@@ -270,7 +270,14 @@ fn build_guild(v: &Value, st: &mut State) -> Guild {
     let mut g = Guild {
         id: id.clone(),
         name: text(props, "name"),
-        icon: guild_icon_url(&id, props["icon"].as_str(), 64),
+        icon: guild_icon_url(
+            &id,
+            props["icon"]
+                .as_str()
+                .or_else(|| v["icon"].as_str())
+                .or_else(|| props["icon_hash"].as_str()),
+            64,
+        ),
         sections: vec![Section {
             id: None,
             name: None,
@@ -278,7 +285,22 @@ fn build_guild(v: &Value, st: &mut State) -> Guild {
         }],
         roles: HashMap::new(),
         members: HashMap::new(),
-        emojis: Vec::new(),
+        emojis: array(&v["emojis"])
+            .iter()
+            .filter(|e| e["unavailable"].as_bool() != Some(true))
+            .filter_map(|e| {
+                let id = text(e, "id");
+                let name = text(e, "name");
+                if id.is_empty() || name.is_empty() {
+                    return None;
+                }
+                Some(GuildEmoji {
+                    id,
+                    name,
+                    animated: e["animated"].as_bool().unwrap_or(false),
+                })
+            })
+            .collect(),
         unread: false,
         mention_count: 0,
     };
@@ -384,7 +406,11 @@ fn apply_voice_state(
             deaf,
             suppress,
         };
-        st.voice.members.entry(ch_id.clone()).or_default().push(entry);
+        st.voice
+            .members
+            .entry(ch_id.clone())
+            .or_default()
+            .push(entry);
     }
 
     // Track our own live voice session state for Voice Gateway handoff.
@@ -569,6 +595,36 @@ pub fn handle_dispatch(st: &mut State, event: &str, d: &Value) {
                     }
                 }
             }
+            st.guild_folders = array(&d["user_settings"]["guild_folders"])
+                .iter()
+                .map(|f| GuildFolder {
+                    id: optional(f, "id").or_else(|| f["id"].as_u64().map(|id| id.to_string())),
+                    name: optional(f, "name"),
+                    color: f["color"].as_u64().map(|color| color as u32),
+                    guild_ids: array(&f["guild_ids"])
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect(),
+                })
+                .collect();
+            let mut order: Vec<&str> = st
+                .guild_folders
+                .iter()
+                .flat_map(|f| f.guild_ids.iter().map(String::as_str))
+                .collect();
+            if order.is_empty() {
+                order = array(&d["user_settings"]["guild_positions"])
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+            }
+            st.guilds.sort_by_key(|g| {
+                order
+                    .iter()
+                    .position(|id| *id == g.id)
+                    .unwrap_or(usize::MAX)
+            });
             for c in array(&d["private_channels"]) {
                 if let Some(c) = channel(c, None, st) {
                     st.dms.push(c);
@@ -955,7 +1011,12 @@ pub async fn run_gateway(
                                     break;
                                 }
                             }
-                            GwCmd::UpdatePresence { .. } => {}
+                            GwCmd::UpdatePresence { status } => {
+                                let payload = json!({"op":3,"d":{"since":0,"activities":[],"status":status,"afk":false}});
+                                if ws.send(Message::Text(payload.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                     _ = typing_tick.tick() => {
@@ -1061,6 +1122,91 @@ pub async fn run_gateway(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_guild_icon_fallback() {
+        for (v, hash) in [
+            (
+                json!({"icon":"top","properties":{"icon":"nested","icon_hash":"hash"}}),
+                Some("nested"),
+            ),
+            (
+                json!({"icon":"top","properties":{"icon":null,"icon_hash":"hash"}}),
+                Some("top"),
+            ),
+            (json!({"properties":{"icon_hash":"hash"}}), Some("hash")),
+            (json!({"icon":"flat"}), Some("flat")),
+            (json!({"properties":{}}), None),
+        ] {
+            let mut v = v;
+            v["id"] = json!("g");
+            let g = build_guild(&v, &mut State::default());
+            assert_eq!(g.icon, guild_icon_url("g", hash, 64));
+        }
+    }
+
+    #[test]
+    fn gateway_guild_emojis() {
+        let g = build_guild(
+            &json!({"id":"g","emojis":[
+                {"id":"1","name":"static"},
+                {"id":"2","name":"animated","animated":true,"unavailable":false},
+                {"id":"3","name":"hidden","unavailable":true},
+                {"id":"","name":"empty_id"}, {"id":"4","name":""},
+                {"name":"missing_id"}, {"id":"5","name":null}
+            ]}),
+            &mut State::default(),
+        );
+        assert_eq!(g.emojis.len(), 2);
+        assert_eq!((&*g.emojis[0].id, &*g.emojis[0].name), ("1", "static"));
+        assert!(!g.emojis[0].animated);
+        assert_eq!((&*g.emojis[1].id, &*g.emojis[1].name), ("2", "animated"));
+        assert!(g.emojis[1].animated);
+    }
+
+    #[test]
+    fn gateway_ready_folder_ordering() {
+        let mut st = State::default();
+        let mut d = json!({
+            "guilds":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"}],
+            "merged_members":[[{"user":{"id":"u"},"nick":"A member"}]],
+            "user_settings":{
+                "guild_folders":[
+                    {"id":42,"name":"Folder","color":123,"guild_ids":["c","missing","b","c"]},
+                    {"id":null,"guild_ids":["a"]}
+                ],
+                "guild_positions":["d","a"]
+            }
+        });
+        handle_dispatch(&mut st, "READY", &d);
+        assert_eq!(
+            st.guilds.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
+            ["c", "b", "a", "d"]
+        );
+        assert_eq!(st.guilds[2].members["u"].nick.as_deref(), Some("A member"));
+        assert_eq!(st.guild_folders.len(), 2);
+        let f = &st.guild_folders[0];
+        assert_eq!(f.id.as_deref(), Some("42"));
+        assert_eq!(f.name.as_deref(), Some("Folder"));
+        assert_eq!(f.color, Some(123));
+        assert_eq!(f.guild_ids, ["c", "missing", "b", "c"]);
+        assert!(st.guild_folders[1].id.is_none());
+        for folders in [json!([]), Value::Null] {
+            d["user_settings"]["guild_folders"] = folders;
+            handle_dispatch(&mut st, "READY", &d);
+            assert!(st.guild_folders.is_empty());
+            assert_eq!(
+                st.guilds.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
+                ["d", "a", "b", "c"]
+            );
+        }
+        d["user_settings"] = Value::Null;
+        handle_dispatch(&mut st, "READY", &d);
+        assert_eq!(
+            st.guilds.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
+            ["a", "b", "c", "d"]
+        );
+    }
 
     fn ready() -> State {
         let mut st = State::default();

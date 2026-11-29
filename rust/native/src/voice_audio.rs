@@ -3,7 +3,7 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -72,9 +72,44 @@ pub struct CapturedFrame {
 #[derive(Default)]
 pub struct PlaybackMixer {
     streams: HashMap<u32, VecDeque<f32>>,
+    ssrc_to_user: HashMap<u32, u64>,
+    user_volumes: HashMap<u64, f32>,
+    user_muted: HashSet<u64>,
 }
 
 impl PlaybackMixer {
+    pub fn set_ssrc_user(&mut self, ssrc: u32, user_id: u64) {
+        self.ssrc_to_user.insert(ssrc, user_id);
+    }
+
+    pub fn set_user_volume(&mut self, user_id: u64, volume: f32) {
+        self.user_volumes.insert(user_id, volume.clamp(0.0, 2.0));
+    }
+
+    pub fn set_user_muted(&mut self, user_id: u64, muted: bool) {
+        if muted {
+            self.user_muted.insert(user_id);
+        } else {
+            self.user_muted.remove(&user_id);
+        }
+    }
+
+    /// Replace user preferences, ignoring keys that are not numeric user IDs.
+    pub fn load_user_prefs(&mut self, volumes: &HashMap<String, f32>, muted: &HashSet<String>) {
+        self.user_volumes.clear();
+        self.user_muted.clear();
+        for (user_id, &volume) in volumes {
+            if let Ok(user_id) = user_id.parse() {
+                self.set_user_volume(user_id, volume);
+            }
+        }
+        for user_id in muted {
+            if let Ok(user_id) = user_id.parse() {
+                self.set_user_muted(user_id, true);
+            }
+        }
+    }
+
     /// Push decoded 48 kHz stereo interleaved f32 samples for one speaker SSRC.
     pub fn push(&mut self, ssrc: u32, samples: &[f32]) {
         let buf = self.streams.entry(ssrc).or_default();
@@ -88,6 +123,7 @@ impl PlaybackMixer {
     /// Remove a disconnected SSRC buffer.
     pub fn remove(&mut self, ssrc: u32) {
         self.streams.remove(&ssrc);
+        self.ssrc_to_user.remove(&ssrc);
     }
 
     /// Pop and sum `frames` stereo frames (at 48 kHz) across all active speakers,
@@ -97,11 +133,18 @@ impl PlaybackMixer {
         out.clear();
         out.resize(len, 0.0);
         self.streams.retain(|_, q| !q.is_empty());
-        for q in self.streams.values_mut() {
+        for (ssrc, q) in &mut self.streams {
+            let gain = self.ssrc_to_user.get(ssrc).map_or(1.0, |user_id| {
+                if self.user_muted.contains(user_id) {
+                    0.0
+                } else {
+                    self.user_volumes.get(user_id).copied().unwrap_or(1.0)
+                }
+            });
             let avail = q.len().min(len);
             for sample in out.iter_mut().take(avail) {
                 if let Some(s) = q.pop_front() {
-                    *sample += s;
+                    *sample += s * gain;
                 }
             }
         }
@@ -507,6 +550,77 @@ mod tests {
         assert!(out[0] > 0.7 && out[0] <= 1.0); // soft-clipped 1.2
         assert!((out[1] - (-0.4)).abs() < 1e-5);
         assert!(out[2] > 0.8 && out[2] <= 1.0);
+    }
+
+    #[test]
+    fn mixer_applies_per_user_gain_before_global_volume_and_clipping() {
+        let mut mixer = PlaybackMixer::default();
+        mixer.set_ssrc_user(1, 10);
+        mixer.set_ssrc_user(2, 20);
+        mixer.set_ssrc_user(3, 30);
+        mixer.set_user_volume(10, 3.0);
+        mixer.set_user_volume(20, -1.0);
+        mixer.push(1, &[0.6, 0.2]);
+        mixer.push(2, &[0.8, 0.8]);
+        mixer.push(3, &[0.2, 0.2]); // Mapped user with default gain.
+        mixer.push(4, &[0.2, 0.2]); // Unmapped SSRC with default gain.
+        let mut out = Vec::new();
+        mixer.mix_stereo_48k(1, 0.75, &mut out);
+        assert!((out[0] - 1.2_f32.tanh()).abs() < 1e-5);
+        assert!((out[1] - 0.6).abs() < 1e-5);
+        assert_eq!(mixer.user_volumes[&10], 2.0);
+        assert_eq!(mixer.user_volumes[&20], 0.0);
+    }
+
+    #[test]
+    fn mixer_local_mute_consumes_samples_and_can_be_cleared() {
+        let mut mixer = PlaybackMixer::default();
+        mixer.set_ssrc_user(1, 10);
+        mixer.set_ssrc_user(2, 10);
+        mixer.set_user_volume(10, 0.5);
+        mixer.set_user_muted(10, true);
+        mixer.push(1, &[0.8, 0.8, 0.4, 0.4]);
+        mixer.push(2, &[0.8, 0.8]);
+        mixer.push(3, &[0.1, 0.1]);
+        let mut out = Vec::new();
+        mixer.mix_stereo_48k(1, 1.0, &mut out);
+        assert_eq!(out, vec![0.1, 0.1]);
+        mixer.set_user_muted(10, false);
+        mixer.mix_stereo_48k(1, 1.0, &mut out);
+        assert_eq!(out, vec![0.2, 0.2]);
+        mixer.remove(1);
+        assert!(!mixer.ssrc_to_user.contains_key(&1));
+        mixer.push(1, &[0.4, 0.4]);
+        mixer.mix_stereo_48k(1, 1.0, &mut out);
+        assert_eq!(out, vec![0.4, 0.4]);
+    }
+
+    #[test]
+    fn mixer_load_user_prefs_replaces_and_clamps_preferences() {
+        let mut mixer = PlaybackMixer::default();
+        mixer.set_user_volume(99, 0.5);
+        mixer.set_user_muted(99, true);
+        mixer.load_user_prefs(
+            &HashMap::from([
+                ("10".into(), 3.0),
+                ("20".into(), -1.0),
+                ("30".into(), 0.5),
+                ("invalid".into(), 1.0),
+            ]),
+            &HashSet::from(["10".into(), "invalid".into()]),
+        );
+        assert_eq!(
+            mixer.user_volumes,
+            HashMap::from([(10, 2.0), (20, 0.0), (30, 0.5)])
+        );
+        assert_eq!(mixer.user_muted, HashSet::from([10]));
+        mixer.set_ssrc_user(1, 10);
+        mixer.set_ssrc_user(2, 30);
+        mixer.push(1, &[0.8, 0.8]);
+        mixer.push(2, &[0.4, 0.4]);
+        let mut out = Vec::new();
+        mixer.mix_stereo_48k(1, 1.0, &mut out);
+        assert_eq!(out, vec![0.2, 0.2]);
     }
 
     #[test]
