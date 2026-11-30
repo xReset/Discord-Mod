@@ -32,6 +32,13 @@ pub const DND: Color32 = Color32::from_rgb(242, 63, 66);
 pub const OFFLINE: Color32 = Color32::from_rgb(128, 132, 142);
 
 /// Apply the Discord dark theme visuals and scale to the egui context.
+/// Adds the Phosphor (fill) icon font used for Discord-style icons.
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Fill);
+    ctx.set_fonts(fonts);
+}
+
 pub fn apply_discord_theme(ctx: &egui::Context, scale: f32) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG_CHAT;

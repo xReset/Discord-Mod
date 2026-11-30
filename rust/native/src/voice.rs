@@ -9,7 +9,9 @@ use crate::voice_audio::{
 use crate::voice_crypto::{
     build_ip_discovery_packet, parse_ip_discovery_response, EncryptionMode, VoiceCipher,
 };
-use davey::{DaveSession, MediaType, ProposalsOperationType, DAVE_PROTOCOL_VERSION, OPUS_SILENCE_PACKET};
+use davey::{
+    DaveSession, MediaType, ProposalsOperationType, DAVE_PROTOCOL_VERSION, OPUS_SILENCE_PACKET,
+};
 use eframe::egui;
 use futures_util::{SinkExt, StreamExt};
 use rusty_opus::{Application, OpusDecoder, OpusEncoder};
@@ -139,7 +141,10 @@ pub async fn run_voice_manager(
                 }
                 logger::info(
                     "voice",
-                    format!("connecting to voice channel {} ({})", info.channel_id, info.endpoint),
+                    format!(
+                        "connecting to voice channel {} ({})",
+                        info.channel_id, info.endpoint
+                    ),
                 );
                 active_info = Some(info.clone());
                 let st2 = st.clone();
@@ -738,7 +743,10 @@ where
                 let recognized = m.recognized_vec();
                 m.dave
                     .as_mut()
-                    .and_then(|d| d.process_proposals(op_type, proposals, Some(&recognized)).ok())
+                    .and_then(|d| {
+                        d.process_proposals(op_type, proposals, Some(&recognized))
+                            .ok()
+                    })
                     .flatten()
             };
             if let Some(cw) = commit_welcome {
@@ -871,7 +879,11 @@ where
         .map_err(|e| format!("DAVE Op 31 send failed: {e}"))
 }
 
-fn update_dave_ui_status(media: &Arc<Mutex<MediaShared>>, st: &Arc<Mutex<State>>, ctx: &egui::Context) {
+fn update_dave_ui_status(
+    media: &Arc<Mutex<MediaShared>>,
+    st: &Arc<Mutex<State>>,
+    ctx: &egui::Context,
+) {
     let (active, code) = {
         let m = media.lock().unwrap();
         match &m.dave {

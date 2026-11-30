@@ -184,6 +184,13 @@ pub fn parse_msg(v: &Value, st: &State) -> Msg {
                 footer_text: optional(&e["footer"], "text"),
                 timestamp: optional(e, "timestamp"),
                 kind: text(e, "type"),
+                provider_name: optional(&e["provider"], "name"),
+                author_url: optional(&e["author"], "url"),
+                footer_icon: optional(&e["footer"], "icon_url"),
+                thumbnail_size: e["thumbnail"]["width"]
+                    .as_u64()
+                    .zip(e["thumbnail"]["height"].as_u64())
+                    .map(|(w, h)| (w as u32, h as u32)),
                 fields: array(&e["fields"])
                     .iter()
                     .map(|f| EmbedField {
@@ -216,18 +223,100 @@ pub fn parse_msg(v: &Value, st: &State) -> Msg {
         ghost_ping: false,
         edited: v["edited_timestamp"].is_string(),
         edit_history: Vec::new(),
+        kind: v["type"].as_u64().unwrap_or(0) as u32,
+        bot: v["author"]["bot"].as_bool().unwrap_or(false)
+            || v.get("webhook_id").is_some_and(|w| !w.is_null()),
+        stickers: array(&v["sticker_items"])
+            .iter()
+            .map(|s| Sticker {
+                id: text(s, "id"),
+                name: text(s, "name"),
+                format: s["format_type"].as_u64().unwrap_or(1) as u32,
+            })
+            .collect(),
+        forwarded: array(&v["message_snapshots"]).first().map(|snap| {
+            let inner = &snap["message"];
+            let parsed = parse_msg(inner, st);
+            Forwarded {
+                content: parsed.content,
+                attachments: parsed.attachments,
+                embeds: parsed.embeds,
+                timestamp: parsed.timestamp,
+            }
+        }),
+        poll: v.get("poll").filter(|p| p.is_object()).map(|p| {
+            let counts = array(&p["results"]["answer_counts"]);
+            Poll {
+                question: text(&p["question"], "text"),
+                answers: array(&p["answers"])
+                    .iter()
+                    .map(|a| {
+                        let id = a["answer_id"].as_u64().unwrap_or(0);
+                        let c = counts.iter().find(|c| c["id"].as_u64() == Some(id));
+                        PollAnswer {
+                            id,
+                            text: text(&a["poll_media"], "text"),
+                            emoji: optional(&a["poll_media"]["emoji"], "name"),
+                            count: c.and_then(|c| c["count"].as_u64()).unwrap_or(0) as u32,
+                            me: c.and_then(|c| c["me_voted"].as_bool()).unwrap_or(false),
+                        }
+                    })
+                    .collect(),
+                expiry: optional(p, "expiry"),
+                finalized: p["results"]["is_finalized"].as_bool().unwrap_or(false),
+                multiselect: p["allow_multiselect"].as_bool().unwrap_or(false),
+            }
+        }),
+        buttons: collect_buttons(&v["components"]),
+        interaction: v
+            .get("interaction_metadata")
+            .or(v.get("interaction"))
+            .filter(|i| i.is_object())
+            .map(|i| {
+                let u = &i["user"];
+                (
+                    u["global_name"]
+                        .as_str()
+                        .or(u["username"].as_str())
+                        .unwrap_or("?")
+                        .to_owned(),
+                    text(i, "name"),
+                )
+            })
+            .filter(|(_, name)| !name.is_empty()),
     }
 }
 
-fn channel(v: &Value, guild_id: Option<&str>, st: &mut State) -> Option<Chan> {
+/// Buttons from action rows (type 2), in display order; nested layouts are walked.
+fn collect_buttons(v: &Value) -> Vec<ButtonComp> {
+    let mut out = Vec::new();
+    for c in array(v) {
+        if c["type"] == 2 {
+            out.push(ButtonComp {
+                label: text(c, "label"),
+                emoji: optional(&c["emoji"], "name"),
+                url: optional(c, "url"),
+                style: c["style"].as_u64().unwrap_or(2) as u32,
+                disabled: c["disabled"].as_bool().unwrap_or(false),
+            });
+        } else if c.get("components").is_some() {
+            out.extend(collect_buttons(&c["components"]));
+        }
+    }
+    out
+}
+
+pub fn channel(v: &Value, guild_id: Option<&str>, st: &mut State) -> Option<Chan> {
     let kind = match v["type"].as_u64().unwrap_or(0) {
         0 => ChanKind::Text,
         1 => ChanKind::Dm,
-        2 | 13 => ChanKind::Voice,
+        2 => ChanKind::Voice,
+        13 => ChanKind::Stage,
         3 => ChanKind::GroupDm,
         5 => ChanKind::Announcement,
         10..=12 => ChanKind::Thread,
-        15 | 16 => ChanKind::Forum,
+        15 => ChanKind::Forum,
+        16 => ChanKind::Media,
         _ => return None,
     };
     for u in array(&v["recipients"]) {
@@ -260,6 +349,9 @@ fn channel(v: &Value, guild_id: Option<&str>, st: &mut State) -> Option<Chan> {
         unread: false,
         mention_count: 0,
         nsfw: v["nsfw"].as_bool().unwrap_or(false),
+        parent_id: optional(v, "parent_id"),
+        message_count: v["message_count"].as_u64().unwrap_or(0) as u32,
+        archived: v["thread_metadata"]["archived"].as_bool().unwrap_or(false),
     })
 }
 
@@ -303,6 +395,13 @@ fn build_guild(v: &Value, st: &mut State) -> Guild {
             .collect(),
         unread: false,
         mention_count: 0,
+        member_list: Vec::new(),
+        online_count: 0,
+        member_count: v["member_count"]
+            .as_u64()
+            .or(props["member_count"].as_u64())
+            .unwrap_or(0) as u32,
+        owner_id: optional(props, "owner_id").or_else(|| optional(v, "owner_id")),
     };
     for r in array(&v["roles"]) {
         let role = RoleInfo {
@@ -310,6 +409,9 @@ fn build_guild(v: &Value, st: &mut State) -> Guild {
             name: text(r, "name"),
             color: r["color"].as_u64().unwrap_or(0) as u32,
             position: r["position"].as_i64().unwrap_or(0),
+            hoist: r["hoist"].as_bool().unwrap_or(false),
+            icon: optional(r, "icon"),
+            unicode_emoji: optional(r, "unicode_emoji"),
         };
         g.roles.insert(role.id.clone(), role);
     }
@@ -332,15 +434,13 @@ fn build_guild(v: &Value, st: &mut State) -> Guild {
             });
         }
     }
-    for c in channels {
+    // Parents first so threads can attach under them.
+    let (threads, normal): (Vec<_>, Vec<_>) = channels
+        .into_iter()
+        .partition(|c| matches!(c["type"].as_u64(), Some(10..=12)));
+    for c in normal.into_iter().chain(threads) {
         if let Some(chan) = channel(c, Some(&id), st) {
-            let parent = c["parent_id"].as_str();
-            let idx = g
-                .sections
-                .iter()
-                .position(|s| s.id.as_deref() == parent)
-                .unwrap_or(0);
-            g.sections[idx].channels.push(chan);
+            crate::model::place_channel(&mut g, chan);
         }
     }
     for p in array(&v["presences"]) {
@@ -462,7 +562,136 @@ fn presence(st: &mut State, v: &Value) {
     let id = optional(&v["user"], "id").or_else(|| optional(v, "user_id"));
     if let Some(id) = id {
         st.presences
-            .insert(id, PresenceStatus::from_str(&text(v, "status")));
+            .insert(id.clone(), PresenceStatus::from_str(&text(v, "status")));
+        if v.get("activities").is_some() {
+            match activity_line(&v["activities"]) {
+                Some(line) => st.activities.insert(id, line),
+                None => st.activities.remove(&id),
+            };
+        }
+    }
+}
+
+/// Discord's one-line activity: custom status text, else "Playing X" / "Listening to X" etc.
+fn activity_line(acts: &Value) -> Option<String> {
+    let acts = acts.as_array()?;
+    if let Some(custom) = acts.iter().find(|a| a["type"] == 4) {
+        let emoji = custom["emoji"]["name"]
+            .as_str()
+            .filter(|_| custom["emoji"]["id"].is_null());
+        let state = custom["state"].as_str().unwrap_or("");
+        let line = format!("{} {state}", emoji.unwrap_or("")).trim().to_owned();
+        if !line.is_empty() {
+            return Some(line);
+        }
+    }
+    let a = acts.iter().find(|a| a["type"] != 4)?;
+    let name = a["name"].as_str()?;
+    Some(match a["type"].as_u64() {
+        Some(1) => format!("Streaming {name}"),
+        Some(2) => format!("Listening to {name}"),
+        Some(3) => format!("Watching {name}"),
+        Some(5) => format!("Competing in {name}"),
+        _ => format!("Playing {name}"),
+    })
+}
+
+/// Apply one GUILD_MEMBER_LIST_UPDATE item, caching members and presences it carries.
+fn list_item(st: &mut State, gid: &str, item: &Value) -> Option<ListItem> {
+    if let Some(g) = item.get("group") {
+        return Some(ListItem::Group {
+            id: text(g, "id"),
+            count: g["count"].as_u64().unwrap_or(0) as u32,
+        });
+    }
+    let m = item.get("member")?;
+    cache_user(st, &m["user"]);
+    let info = member(m);
+    let uid = info.user_id.clone();
+    if !m["presence"].is_null() {
+        let mut p = m["presence"].clone();
+        p["user"] = json!({"id": uid});
+        presence(st, &p);
+    }
+    if let Some(g) = st.guilds.iter_mut().find(|g| g.id == gid) {
+        g.members.insert(uid.clone(), info);
+    }
+    Some(ListItem::Member(uid))
+}
+
+fn member_list_update(st: &mut State, d: &Value) {
+    let gid = text(d, "guild_id");
+    let mut list = st
+        .guilds
+        .iter()
+        .find(|g| g.id == gid)
+        .map(|g| g.member_list.clone())
+        .unwrap_or_default();
+    for op in array(&d["ops"]) {
+        match op["op"].as_str() {
+            Some("SYNC") => {
+                let start = op["range"][0].as_u64().unwrap_or(0) as usize;
+                let items: Vec<ListItem> = array(&op["items"])
+                    .iter()
+                    .filter_map(|i| list_item(st, &gid, i))
+                    .collect();
+                if list.len() < start {
+                    list.resize(start, ListItem::Member(String::new()));
+                }
+                let end = (start + items.len()).min(list.len());
+                list.splice(start..end, items);
+            }
+            Some("INSERT") => {
+                let i = op["index"].as_u64().unwrap_or(0) as usize;
+                if let Some(item) = list_item(st, &gid, &op["item"]) {
+                    list.insert(i.min(list.len()), item);
+                }
+            }
+            Some("UPDATE") => {
+                let i = op["index"].as_u64().unwrap_or(0) as usize;
+                if let Some(item) = list_item(st, &gid, &op["item"]) {
+                    if i < list.len() {
+                        list[i] = item;
+                    }
+                }
+            }
+            Some("DELETE") => {
+                let i = op["index"].as_u64().unwrap_or(0) as usize;
+                if i < list.len() {
+                    list.remove(i);
+                }
+            }
+            Some("INVALIDATE") => {
+                let start = op["range"][0].as_u64().unwrap_or(0) as usize;
+                let end = (op["range"][1].as_u64().unwrap_or(0) as usize + 1).min(list.len());
+                if start < end {
+                    list.drain(start..end);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(g) = st.guilds.iter_mut().find(|g| g.id == gid) {
+        // Group counts come with the event; keep headers current.
+        for grp in array(&d["groups"]) {
+            let id = text(grp, "id");
+            let count = grp["count"].as_u64().unwrap_or(0) as u32;
+            for item in &mut list {
+                if let ListItem::Group { id: gi, count: c } = item {
+                    if *gi == id {
+                        *c = count;
+                    }
+                }
+            }
+        }
+        list.retain(|i| !matches!(i, ListItem::Member(id) if id.is_empty()));
+        g.member_list = list;
+        if let Some(n) = d["online_count"].as_u64() {
+            g.online_count = n as u32;
+        }
+        if let Some(n) = d["member_count"].as_u64() {
+            g.member_count = n as u32;
+        }
     }
 }
 
@@ -666,20 +895,16 @@ pub fn handle_dispatch(st: &mut State, event: &str, d: &Value) {
             st.connected = true;
             st.status = "Connected".into();
         }
-        "GUILD_CREATE" => {
-            if !d["unavailable"].as_bool().unwrap_or(false) {
-                let g = build_guild(d, st);
-                if let Some(old) = st.guilds.iter_mut().find(|old| old.id == g.id) {
-                    *old = g;
-                } else {
-                    st.guilds.push(g);
-                }
+        "GUILD_CREATE" if !d["unavailable"].as_bool().unwrap_or(false) => {
+            let g = build_guild(d, st);
+            if let Some(old) = st.guilds.iter_mut().find(|old| old.id == g.id) {
+                *old = g;
+            } else {
+                st.guilds.push(g);
             }
         }
-        "GUILD_DELETE" => {
-            if !d["unavailable"].as_bool().unwrap_or(false) {
-                st.guilds.retain(|g| g.id != text(d, "id"));
-            }
+        "GUILD_DELETE" if !d["unavailable"].as_bool().unwrap_or(false) => {
+            st.guilds.retain(|g| g.id != text(d, "id"));
         }
         "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "THREAD_CREATE" | "THREAD_UPDATE" => {
             let id = text(d, "id");
@@ -730,6 +955,15 @@ pub fn handle_dispatch(st: &mut State, event: &str, d: &Value) {
                 if let Some(nsfw) = d["nsfw"].as_bool() {
                     c.nsfw = nsfw;
                 }
+                if d.get("parent_id").is_some() {
+                    c.parent_id = optional(d, "parent_id");
+                }
+                if let Some(n) = d["message_count"].as_u64() {
+                    c.message_count = n as u32;
+                }
+                if let Some(a) = d["thread_metadata"]["archived"].as_bool() {
+                    c.archived = a;
+                }
                 if d.get("type").is_some() {
                     if let Some(new) = channel(d, guild_id.as_deref(), st) {
                         c.kind = new.kind;
@@ -745,15 +979,9 @@ pub fn handle_dispatch(st: &mut State, event: &str, d: &Value) {
                         for s in &mut g.sections {
                             s.channels.retain(|ch| ch.id != id);
                         }
-                        let target = if d.get("parent_id").is_some() {
-                            g.sections
-                                .iter()
-                                .position(|s| s.id.as_deref() == d["parent_id"].as_str())
-                                .unwrap_or(0)
-                        } else {
-                            previous
-                        };
-                        if let Some(s) = g.sections.get_mut(target) {
+                        if d.get("parent_id").is_some() {
+                            crate::model::place_channel(g, c);
+                        } else if let Some(s) = g.sections.get_mut(previous) {
                             s.channels.push(c);
                         }
                     }
@@ -886,6 +1114,56 @@ pub fn handle_dispatch(st: &mut State, event: &str, d: &Value) {
             });
         }
         "PRESENCE_UPDATE" => presence(st, d),
+        "GUILD_MEMBER_LIST_UPDATE" => member_list_update(st, d),
+        "THREAD_LIST_SYNC" => {
+            let gid = text(d, "guild_id");
+            for t in array(&d["threads"]) {
+                if let Some(c) = channel(t, Some(&gid), st) {
+                    if let Some(g) = st.guilds.iter_mut().find(|g| g.id == gid) {
+                        if !g
+                            .sections
+                            .iter()
+                            .any(|s| s.channels.iter().any(|x| x.id == c.id))
+                        {
+                            crate::model::place_channel(g, c);
+                        }
+                    }
+                }
+            }
+        }
+        "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" => {
+            let r = &d["role"];
+            if let Some(g) = st.guilds.iter_mut().find(|g| g.id == text(d, "guild_id")) {
+                let role = RoleInfo {
+                    id: text(r, "id"),
+                    name: text(r, "name"),
+                    color: r["color"].as_u64().unwrap_or(0) as u32,
+                    position: r["position"].as_i64().unwrap_or(0),
+                    hoist: r["hoist"].as_bool().unwrap_or(false),
+                    icon: optional(r, "icon"),
+                    unicode_emoji: optional(r, "unicode_emoji"),
+                };
+                g.roles.insert(role.id.clone(), role);
+            }
+        }
+        "GUILD_ROLE_DELETE" => {
+            if let Some(g) = st.guilds.iter_mut().find(|g| g.id == text(d, "guild_id")) {
+                g.roles.remove(&text(d, "role_id"));
+            }
+        }
+        "GUILD_MEMBERS_CHUNK" => {
+            let gid = text(d, "guild_id");
+            for v in d["members"].as_array().into_iter().flatten() {
+                cache_user(st, &v["user"]);
+                let mut m = member(v);
+                if m.user_id.is_empty() {
+                    m.user_id = text(&v["user"], "id");
+                }
+                if let Some(g) = st.guilds.iter_mut().find(|g| g.id == gid) {
+                    g.members.entry(m.user_id.clone()).or_insert(m);
+                }
+            }
+        }
         "GUILD_MEMBER_ADD" | "GUILD_MEMBER_UPDATE" => {
             cache_user(st, &d["user"]);
             let m = member(d);
@@ -1017,6 +1295,20 @@ pub async fn run_gateway(
                                     break;
                                 }
                             }
+                            GwCmd::SearchMembers { guild_id, query } => {
+                                let payload = json!({"op":8,"d":{"guild_id":[guild_id],"query":query,"limit":10,"presences":false}});
+                                if ws.send(Message::Text(payload.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            GwCmd::SubscribeGuild { guild_id, channel_id } => {
+                                let mut channels = serde_json::Map::new();
+                                channels.insert(channel_id, json!([[0, 99], [100, 199]]));
+                                let payload = json!({"op":14,"d":{"guild_id":guild_id,"typing":true,"threads":true,"activities":true,"members":[],"channels":channels,"thread_member_lists":[]}});
+                                if ws.send(Message::Text(payload.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                     _ = typing_tick.tick() => {
@@ -1143,6 +1435,55 @@ mod tests {
             let g = build_guild(&v, &mut State::default());
             assert_eq!(g.icon, guild_icon_url("g", hash, 64));
         }
+    }
+
+    #[test]
+    fn gateway_member_list_threads_and_message_parts() {
+        let mut st = ready();
+        // Thread "t" sits directly under its parent "c" in the Category section.
+        let sec = st.guilds[0]
+            .sections
+            .iter()
+            .find(|s| s.id.as_deref() == Some("cat"))
+            .unwrap();
+        let ids: Vec<&str> = sec.channels.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["c", "t"]);
+        handle_dispatch(
+            &mut st,
+            "GUILD_MEMBER_LIST_UPDATE",
+            &json!({"guild_id":"g","online_count":1,"member_count":2,"groups":[{"id":"high","count":1}],"ops":[
+                {"op":"SYNC","range":[0,99],"items":[
+                    {"group":{"id":"high","count":1}},
+                    {"member":{"user":{"id":"x","username":"X"},"roles":["high"],"presence":{"status":"dnd","activities":[{"type":0,"name":"Game"}]}}},
+                    {"group":{"id":"offline","count":1}},
+                    {"member":{"user":{"id":"u","username":"User"},"roles":[]}}]},
+                {"op":"DELETE","index":3},
+                {"op":"INSERT","index":3,"item":{"member":{"user":{"id":"y","username":"Y"},"roles":[]}}}]}),
+        );
+        let g = &st.guilds[0];
+        assert_eq!(g.member_list.len(), 4);
+        assert_eq!(g.member_list[1], ListItem::Member("x".into()));
+        assert_eq!(g.member_list[3], ListItem::Member("y".into()));
+        assert_eq!(st.presences["x"], PresenceStatus::Dnd);
+        assert_eq!(st.activities["x"], "Playing Game");
+        assert_eq!(g.online_count, 1);
+
+        let mut v = message();
+        v["type"] = json!(7);
+        v["author"]["bot"] = json!(true);
+        v["sticker_items"] = json!([{"id":"s","name":"wave","format_type":4}]);
+        v["message_snapshots"] = json!([{"message":{"content":"fw text","timestamp":"t1"}}]);
+        v["components"] = json!([{"type":1,"components":[{"type":2,"style":5,"label":"Site","url":"https://x"}]}]);
+        v["poll"] = json!({"question":{"text":"Q"},"answers":[{"answer_id":1,"poll_media":{"text":"A"}}],
+            "results":{"is_finalized":false,"answer_counts":[{"id":1,"count":3,"me_voted":true}]}});
+        let m = parse_msg(&v, &st);
+        assert!(m.bot);
+        assert_eq!(m.system_text().unwrap(), "User joined the server.");
+        assert!(m.stickers[0].url().unwrap().ends_with("s.gif?size=160"));
+        assert_eq!(m.forwarded.as_ref().unwrap().content, "fw text");
+        assert_eq!(m.buttons[0].url.as_deref(), Some("https://x"));
+        let poll = m.poll.unwrap();
+        assert_eq!((poll.answers[0].count, poll.answers[0].me), (3, true));
     }
 
     #[test]

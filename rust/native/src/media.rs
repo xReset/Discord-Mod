@@ -45,6 +45,8 @@ pub struct TextureCache {
     requested: HashSet<String>,
     pinned: HashSet<String>,
     order: Vec<String>,
+    /// Animated textures: frames, per-frame delays (ms) and total loop length (ms).
+    anims: HashMap<String, (Vec<egui::TextureHandle>, Vec<u32>, u32)>,
 }
 
 impl TextureCache {
@@ -75,6 +77,45 @@ impl TextureCache {
         if pinned {
             self.pinned.insert(url.to_owned());
         }
+        if let Some((frames, delays, total)) = self.anims.get(url) {
+            let now_ms = (ctx.input(|i| i.time) * 1000.0) as u64 % u64::from((*total).max(1));
+            let (mut acc, mut index) = (0u64, frames.len() - 1);
+            for (i, d) in delays.iter().enumerate() {
+                acc += u64::from(*d);
+                if now_ms < acc {
+                    index = i;
+                    break;
+                }
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(
+                acc.saturating_sub(now_ms).max(10),
+            ));
+            let id = frames[index].id();
+            self.order.retain(|entry| entry != url);
+            self.order.push(url.to_owned());
+            return Some(id);
+        }
+        if let Some(ImgState::Animated(frames)) = images.get(url) {
+            self.evict_for_new();
+            let handles: Vec<_> = frames
+                .iter()
+                .enumerate()
+                .map(|(i, (img, _))| {
+                    ctx.load_texture(
+                        format!("{url}#{i}"),
+                        img.clone(),
+                        egui::TextureOptions::LINEAR,
+                    )
+                })
+                .collect();
+            let delays: Vec<u32> = frames.iter().map(|(_, d)| *d).collect();
+            let total = delays.iter().sum::<u32>().max(1);
+            let id = handles[0].id();
+            self.anims.insert(url.to_owned(), (handles, delays, total));
+            self.order.push(url.to_owned());
+            ctx.request_repaint();
+            return Some(id);
+        }
         if let Some(h) = self.textures.get(url) {
             let id = h.id();
             self.order.retain(|entry| entry != url);
@@ -84,18 +125,8 @@ impl TextureCache {
         if let Some(ImgState::Ready(ci)) = images.get(url) {
             let h = ctx.load_texture(url, ci.clone(), egui::TextureOptions::LINEAR);
             let id = h.id();
-            while self.textures.len() >= 1024 {
-                let Some(index) = self
-                    .order
-                    .iter()
-                    .position(|entry| !self.pinned.contains(entry))
-                else {
-                    // Keep the bound even when every resident texture is pinned.
-                    return None;
-                };
-                let oldest = self.order.remove(index);
-                self.textures.remove(&oldest);
-                self.requested.remove(&oldest);
+            if !self.evict_for_new() {
+                return None;
             }
             self.textures.insert(url.to_string(), h);
             self.order.push(url.to_string());
@@ -107,12 +138,39 @@ impl TextureCache {
         None
     }
 
+    /// Make room for one more entry; animated GIFs count once per 8 frames.
+    fn evict_for_new(&mut self) -> bool {
+        const TEXTURE_BUDGET: usize = 1024;
+        loop {
+            let used = self.textures.len()
+                + self
+                    .anims
+                    .values()
+                    .map(|(f, _, _)| f.len().div_ceil(8))
+                    .sum::<usize>();
+            if used < TEXTURE_BUDGET {
+                return true;
+            }
+            let Some(index) = self.order.iter().position(|e| !self.pinned.contains(e)) else {
+                // Keep the bound even when every resident texture is pinned.
+                return false;
+            };
+            let oldest = self.order.remove(index);
+            self.textures.remove(&oldest);
+            self.anims.remove(&oldest);
+            self.requested.remove(&oldest);
+        }
+    }
+
     pub fn retry_url(&mut self, url: &str) {
         self.requested.remove(url);
     }
 
     pub fn image_size(&self, url: &str) -> Option<egui::Vec2> {
-        self.textures.get(url).map(|h| h.size_vec2())
+        self.textures
+            .get(url)
+            .or_else(|| self.anims.get(url).map(|(f, _, _)| &f[0]))
+            .map(|h| h.size_vec2())
     }
 }
 
@@ -199,9 +257,40 @@ pub fn draw_attachments(
     cmds: &mpsc::UnboundedSender<Cmd>,
     attachments: &[Attachment],
     actions: &mut Vec<MediaAction>,
+    revealed: &mut std::collections::HashSet<String>,
 ) {
     for a in attachments {
         ui.push_id(&a.id, |ui| {
+            let spoiler_key = format!("att:{}", a.id);
+            if a.filename.starts_with("SPOILER_") && !revealed.contains(&spoiler_key) {
+                let size = a
+                    .width
+                    .zip(a.height)
+                    .map(|(w, h)| fit_dimensions(w as f32, h as f32, 420.0, 300.0))
+                    .unwrap_or((300.0, 170.0));
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(size.0.max(120.0), size.1.max(60.0)),
+                    egui::Sense::click(),
+                );
+                ui.painter().rect_filled(rect, 8.0, theme::BG_RAIL);
+                let pill = egui::Rect::from_center_size(rect.center(), egui::vec2(84.0, 28.0));
+                ui.painter()
+                    .rect_filled(pill, 14.0, egui::Color32::from_black_alpha(200));
+                ui.painter().text(
+                    pill.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "SPOILER",
+                    egui::FontId::proportional(13.0),
+                    theme::TEXT_PRIMARY,
+                );
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    revealed.insert(spoiler_key);
+                }
+                return;
+            }
             if is_image_attachment(a) {
                 inline_image(
                     ui,
@@ -215,6 +304,9 @@ pub fn draw_attachments(
                     egui::vec2(420.0, 300.0),
                     actions,
                 );
+                if is_gif_url(&a.filename) || a.content_type.as_deref() == Some("image/gif") {
+                    favorite_gif_button(ui, cache, &a.url, &a.url, a.width.zip(a.height), actions);
+                }
             } else {
                 egui::Frame::new()
                     .fill(theme::BG_EMBED)
@@ -222,7 +314,15 @@ pub fn draw_attachments(
                     .inner_margin(12.0)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("📄").size(28.0));
+                            let ct = a.content_type.as_deref().unwrap_or("");
+                            let icon = if ct.starts_with("video/") {
+                                crate::icons::ph::FILE_VIDEO
+                            } else if ct.starts_with("audio/") {
+                                crate::icons::ph::FILE_AUDIO
+                            } else {
+                                crate::icons::ph::FILE_TEXT
+                            };
+                            ui.label(egui::RichText::new(icon).size(34.0).color(theme::LINK_BLUE));
                             ui.vertical(|ui| {
                                 if ui.link(&a.filename).clicked() {
                                     actions.push(MediaAction::OpenUrl(a.url.clone()));
@@ -252,164 +352,567 @@ pub fn draw_embeds(
     resolve: &ResolveCtx<'_>,
     actions: &mut Vec<MediaAction>,
 ) {
+    // Discord merges image-only embeds that share the first embed's URL into one gallery.
+    let mut consumed = vec![false; embeds.len()];
     for (index, e) in embeds.iter().enumerate() {
+        if consumed[index] {
+            continue;
+        }
+        let mut gallery: Vec<&Embed> = Vec::new();
+        if let Some(url) = &e.url {
+            for (j, other) in embeds.iter().enumerate().skip(index + 1) {
+                if other.url.as_ref() == Some(url)
+                    && other.image_url.is_some()
+                    && other.title.is_none()
+                    && other.description.is_none()
+                {
+                    consumed[j] = true;
+                    gallery.push(other);
+                }
+            }
+        }
         ui.push_id(index, |ui| {
-            if e.kind == "gifv" {
-                if let Some(src) = e.thumbnail_url.as_deref().or(e.image_url.as_deref()) {
+            draw_one_embed(ui, ctx, cache, images, cmds, e, &gallery, resolve, actions)
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_one_embed(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    cache: &mut TextureCache,
+    images: &HashMap<String, ImgState>,
+    cmds: &mpsc::UnboundedSender<Cmd>,
+    e: &Embed,
+    gallery: &[&Embed],
+    resolve: &ResolveCtx<'_>,
+    actions: &mut Vec<MediaAction>,
+) {
+    if e.kind == "gifv" {
+        let still = e.thumbnail_url.as_deref().or(e.image_url.as_deref());
+        // Prefer Tenor's animated GIF rendition unless it already failed to load.
+        let animated = still.and_then(tenor_gif_url);
+        let src = match (&animated, still) {
+            (Some(gif), _) if !matches!(images.get(gif), Some(ImgState::Failed)) => {
+                Some(gif.as_str())
+            }
+            (_, s) => s,
+        };
+        if let Some(src) = src {
+            inline_image(
+                ui,
+                ctx,
+                cache,
+                images,
+                cmds,
+                src,
+                "GIF",
+                e.image_size.or(e.thumbnail_size),
+                egui::vec2(400.0, 300.0),
+                actions,
+            );
+            if ui.small_button("★").on_hover_text("Favorite GIF").clicked() {
+                let (width, height) = e
+                    .image_size
+                    .or_else(|| cache.image_size(src).map(|s| (s.x as u32, s.y as u32)))
+                    .unwrap_or((0, 0));
+                actions.push(MediaAction::FavoriteGif {
+                    url: e.url.as_deref().unwrap_or(src).to_owned(),
+                    src: src.to_owned(),
+                    width,
+                    height,
+                });
+            }
+        }
+        return;
+    }
+    // Bare image link: Discord shows just the image, no card.
+    if e.kind == "image" && e.title.is_none() && e.description.is_none() {
+        if let Some(src) = e.thumbnail_url.as_deref().or(e.image_url.as_deref()) {
+            inline_image(
+                ui,
+                ctx,
+                cache,
+                images,
+                cmds,
+                src,
+                "Image",
+                e.thumbnail_size.or(e.image_size),
+                egui::vec2(400.0, 300.0),
+                actions,
+            );
+        }
+        return;
+    }
+    let is_video = e.kind == "video" || (e.video_url.is_some() && e.kind != "rich");
+    // Videos and articles show the thumbnail large under the text instead of at the side.
+    let big_thumb = is_video || e.kind == "article";
+    let side_thumb = e.thumbnail_url.as_deref().filter(|_| !big_thumb);
+    let mut no_spoilers = std::collections::HashSet::new();
+    let response = egui::Frame::new()
+        .fill(theme::BG_EMBED)
+        .corner_radius(4)
+        .inner_margin(egui::Margin {
+            left: 16,
+            right: 16,
+            top: 10,
+            bottom: 12,
+        })
+        .show(ui, |ui| {
+            ui.set_max_width(432.0_f32.min(ui.available_width()));
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    if side_thumb.is_some() {
+                        ui.set_max_width((ui.available_width() - 96.0).max(40.0));
+                    }
+                    if let Some(provider) = &e.provider_name {
+                        ui.label(
+                            egui::RichText::new(provider)
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
+                    if let Some(author) = &e.author_name {
+                        ui.horizontal(|ui| {
+                            if let Some(icon) = &e.author_icon {
+                                draw_avatar(
+                                    ui,
+                                    ctx,
+                                    cache,
+                                    images,
+                                    cmds,
+                                    Some(icon),
+                                    author,
+                                    24.0,
+                                    None,
+                                );
+                            }
+                            let text = egui::RichText::new(author)
+                                .strong()
+                                .size(13.0)
+                                .color(theme::TEXT_PRIMARY);
+                            if let Some(url) = &e.author_url {
+                                if ui
+                                    .add(egui::Label::new(text).sense(egui::Sense::click()))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    actions.push(MediaAction::OpenUrl(url.clone()));
+                                }
+                            } else {
+                                ui.label(text);
+                            }
+                        });
+                    }
+                    if let Some(title) = &e.title {
+                        let text = egui::RichText::new(title).strong().size(15.0);
+                        if let Some(url) = &e.url {
+                            if ui
+                                .add(
+                                    egui::Label::new(text.color(theme::LINK_BLUE))
+                                        .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text(url)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                actions.push(MediaAction::OpenUrl(url.clone()));
+                            }
+                        } else {
+                            ui.label(text.color(theme::TEXT_PRIMARY));
+                        }
+                    }
+                    if let Some(description) = &e.description {
+                        let blocks = markdown::parse_markdown(description, resolve);
+                        if let Some(url) = markdown::render_markdown(
+                            ui,
+                            &blocks,
+                            Some(theme::TEXT_NORMAL),
+                            "embed",
+                            &mut no_spoilers,
+                            &mut |u| cache.get_or_request(ctx, u, images, cmds),
+                        ) {
+                            actions.push(MediaAction::OpenUrl(url));
+                        }
+                    }
+                    // Fields: inline fields share a row, up to three.
+                    let mut row: Vec<&crate::model::EmbedField> = Vec::new();
+                    let flush = |ui: &mut egui::Ui,
+                                 row: &mut Vec<&crate::model::EmbedField>,
+                                 cache: &mut TextureCache,
+                                 actions: &mut Vec<MediaAction>| {
+                        if row.is_empty() {
+                            return;
+                        }
+                        let w = (ui.available_width() / row.len() as f32 - 8.0).max(60.0);
+                        ui.horizontal_top(|ui| {
+                            for f in row.drain(..) {
+                                ui.vertical(|ui| {
+                                    ui.set_width(w);
+                                    ui.label(
+                                        egui::RichText::new(&f.name)
+                                            .strong()
+                                            .size(13.0)
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                    let blocks = markdown::parse_markdown(&f.value, resolve);
+                                    let mut sp = std::collections::HashSet::new();
+                                    if let Some(url) = markdown::render_markdown(
+                                        ui,
+                                        &blocks,
+                                        Some(theme::TEXT_NORMAL),
+                                        "field",
+                                        &mut sp,
+                                        &mut |u| cache.get_or_request(ctx, u, images, cmds),
+                                    ) {
+                                        actions.push(MediaAction::OpenUrl(url));
+                                    }
+                                });
+                            }
+                        });
+                    };
+                    for f in &e.fields {
+                        if !f.inline || row.len() == 3 {
+                            flush(ui, &mut row, cache, actions);
+                        }
+                        row.push(f);
+                        if !f.inline {
+                            flush(ui, &mut row, cache, actions);
+                        }
+                    }
+                    flush(ui, &mut row, cache, actions);
+                });
+                if let Some(url) = side_thumb {
                     inline_image(
                         ui,
                         ctx,
                         cache,
                         images,
                         cmds,
-                        src,
-                        "GIF",
+                        url,
+                        "Thumbnail",
+                        e.thumbnail_size,
+                        egui::vec2(80.0, 80.0),
+                        actions,
+                    );
+                }
+            });
+
+            // Main image, gallery images, or a video thumbnail with a play button.
+            if let Some(url) = &e.image_url {
+                if gallery.is_empty() {
+                    inline_image(
+                        ui,
+                        ctx,
+                        cache,
+                        images,
+                        cmds,
+                        url,
+                        e.title.as_deref().unwrap_or("Embed image"),
                         e.image_size,
                         egui::vec2(400.0, 300.0),
                         actions,
                     );
-                    if ui.small_button("★").on_hover_text("Favorite GIF").clicked() {
-                        let (width, height) = e
-                            .image_size
-                            .or_else(|| cache.image_size(src).map(|s| (s.x as u32, s.y as u32)))
-                            .unwrap_or((0, 0));
-                        actions.push(MediaAction::FavoriteGif {
-                            url: e.url.as_deref().unwrap_or(src).to_owned(),
-                            src: src.to_owned(),
-                            width,
-                            height,
-                        });
+                    if is_gif_url(url) {
+                        let page = e.url.as_deref().unwrap_or(url);
+                        favorite_gif_button(ui, cache, page, url, e.image_size, actions);
                     }
-                }
-                return;
-            }
-            let frame = egui::Frame::new()
-                .fill(theme::BG_EMBED)
-                .corner_radius(4)
-                .inner_margin(12.0);
-            let response = frame
-                .show(ui, |ui| {
-                    ui.set_max_width(420.0_f32.min(ui.available_width()));
-                    ui.horizontal_top(|ui| {
-                        ui.vertical(|ui| {
-                            if e.thumbnail_url.is_some() {
-                                ui.set_max_width((ui.available_width() - 88.0).max(40.0));
-                            }
-                            if let Some(author) = &e.author_name {
-                                ui.horizontal(|ui| {
-                                    if let Some(icon) = &e.author_icon {
-                                        draw_avatar(
-                                            ui,
-                                            ctx,
-                                            cache,
-                                            images,
-                                            cmds,
-                                            Some(icon),
-                                            author,
-                                            20.0,
-                                            None,
-                                        );
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(author)
-                                            .strong()
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
-                                });
-                            }
-                            if let Some(title) = &e.title {
-                                if let Some(url) = &e.url {
-                                    if ui.link(egui::RichText::new(title).strong()).clicked() {
-                                        actions.push(MediaAction::OpenUrl(url.clone()));
-                                    }
-                                } else {
-                                    ui.label(egui::RichText::new(title).strong());
-                                }
-                            }
-                            if let Some(description) = &e.description {
-                                ui.label(markdown::message_job(
-                                    description,
-                                    theme::TEXT_NORMAL,
-                                    resolve,
-                                ));
-                            }
-                        });
-                        if let Some(url) = &e.thumbnail_url {
-                            inline_image(
-                                ui,
-                                ctx,
-                                cache,
-                                images,
-                                cmds,
-                                url,
-                                "Thumbnail",
-                                None,
-                                egui::vec2(80.0, 80.0),
-                                actions,
-                            );
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        let all = std::iter::once((url.as_str(), e.image_size)).chain(
+                            gallery
+                                .iter()
+                                .filter_map(|g| g.image_url.as_deref().map(|u| (u, g.image_size))),
+                        );
+                        for (k, (u, size)) in all.enumerate() {
+                            ui.push_id(("gallery", k), |ui| {
+                                inline_image(
+                                    ui,
+                                    ctx,
+                                    cache,
+                                    images,
+                                    cmds,
+                                    u,
+                                    "Image",
+                                    size,
+                                    egui::vec2(198.0, 198.0),
+                                    actions,
+                                );
+                            });
                         }
                     });
-                    egui::Grid::new("embed_fields")
-                        .num_columns(3)
-                        .spacing([12.0, 8.0])
-                        .show(ui, |ui| {
-                            let mut column = 0;
-                            for field in &e.fields {
-                                if !field.inline && column != 0 {
-                                    ui.end_row();
-                                    column = 0;
-                                }
-                                ui.vertical(|ui| {
-                                    ui.set_max_width(if field.inline { 125.0 } else { 396.0 });
-                                    ui.label(egui::RichText::new(&field.name).strong());
-                                    ui.label(markdown::message_job(
-                                        &field.value,
-                                        theme::TEXT_NORMAL,
-                                        resolve,
-                                    ));
-                                });
-                                column += 1;
-                                if !field.inline || column == 3 {
-                                    ui.end_row();
-                                    column = 0;
-                                }
+                }
+            } else if big_thumb {
+                if let Some(thumb) = &e.thumbnail_url {
+                    let before = ui.cursor().min;
+                    inline_image(
+                        ui,
+                        ctx,
+                        cache,
+                        images,
+                        cmds,
+                        thumb,
+                        e.title.as_deref().unwrap_or("Video"),
+                        e.thumbnail_size,
+                        egui::vec2(400.0, 225.0),
+                        actions,
+                    );
+                    if is_video {
+                        let shown = cache
+                            .image_size(thumb)
+                            .or_else(|| {
+                                e.thumbnail_size
+                                    .map(|(w, h)| egui::vec2(w as f32, h as f32))
+                            })
+                            .map(|s| {
+                                let (w, h) = fit_dimensions(s.x, s.y, 400.0, 225.0);
+                                egui::vec2(w, h)
+                            })
+                            .unwrap_or(egui::vec2(400.0, 225.0));
+                        let rect = egui::Rect::from_min_size(before, shown);
+                        let center = rect.center();
+                        ui.painter().circle_filled(
+                            center,
+                            24.0,
+                            egui::Color32::from_black_alpha(170),
+                        );
+                        crate::icons::paint_icon(
+                            ui.painter(),
+                            center,
+                            crate::icons::ph::PLAY,
+                            24.0,
+                            theme::TEXT_PRIMARY,
+                        );
+                        let play = ui.interact(
+                            egui::Rect::from_center_size(center, egui::vec2(48.0, 48.0)),
+                            ui.id().with("play"),
+                            egui::Sense::click(),
+                        );
+                        if play.on_hover_text("Play in browser").clicked() {
+                            if let Some(url) = e.url.as_ref().or(e.video_url.as_ref()) {
+                                actions.push(MediaAction::OpenUrl(url.clone()));
                             }
-                        });
-                    if let Some(url) = &e.image_url {
-                        inline_image(
+                        }
+                    }
+                }
+            }
+
+            let ts = e.timestamp.as_deref().map(markdown::format_timestamp);
+            let footer = [e.footer_text.clone(), ts]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" • ");
+            if !footer.is_empty() {
+                ui.horizontal(|ui| {
+                    if let Some(icon) = &e.footer_icon {
+                        draw_avatar(
                             ui,
                             ctx,
                             cache,
                             images,
                             cmds,
-                            url,
-                            e.title.as_deref().unwrap_or("Embed image"),
-                            e.image_size,
-                            egui::vec2(400.0, 300.0),
-                            actions,
+                            Some(icon),
+                            &footer,
+                            20.0,
+                            None,
                         );
                     }
-                    let footer = [e.footer_text.as_deref(), e.timestamp.as_deref()]
-                        .into_iter()
-                        .flatten()
-                        .collect::<Vec<_>>()
-                        .join(" • ");
-                    if !footer.is_empty() {
-                        ui.label(egui::RichText::new(footer).small().color(theme::TEXT_MUTED));
-                    }
+                    ui.label(
+                        egui::RichText::new(footer)
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                });
+            }
+        })
+        .response;
+    let color = e.color.unwrap_or(0x1e1f22);
+    ui.painter().rect_filled(
+        egui::Rect::from_min_max(
+            response.rect.min,
+            egui::pos2(response.rect.left() + 4.0, response.rect.bottom()),
+        ),
+        egui::CornerRadius {
+            nw: 4,
+            sw: 4,
+            ne: 0,
+            se: 0,
+        },
+        egui::Color32::from_rgb((color >> 16) as u8, (color >> 8) as u8, color as u8),
+    );
+}
+
+/// Stickers: PNG/APNG/GIF render as images; Lottie stickers show their name.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_stickers(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    cache: &mut TextureCache,
+    images: &HashMap<String, ImgState>,
+    cmds: &mpsc::UnboundedSender<Cmd>,
+    stickers: &[crate::model::Sticker],
+) {
+    ui.horizontal(|ui| {
+        for s in stickers {
+            match s
+                .url()
+                .and_then(|u| cache.get_or_request(ctx, &u, images, cmds))
+            {
+                Some(t) => {
+                    ui.add(egui::Image::new((t, egui::vec2(160.0, 160.0))))
+                        .on_hover_text(&s.name);
+                }
+                None => {
+                    ui.label(
+                        egui::RichText::new(format!("{}  {}", crate::icons::ph::STICKER, s.name))
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// Read-only poll card with Discord's result bars.
+pub fn draw_poll(ui: &mut egui::Ui, poll: &crate::model::Poll) {
+    let total: u32 = poll.answers.iter().map(|a| a.count).sum();
+    egui::Frame::new()
+        .fill(theme::BG_EMBED)
+        .stroke(egui::Stroke::new(1.0, theme::BG_SELECTED))
+        .corner_radius(8)
+        .inner_margin(16.0)
+        .show(ui, |ui| {
+            ui.set_width(420.0_f32.min(ui.available_width()));
+            ui.label(
+                egui::RichText::new(&poll.question)
+                    .strong()
+                    .size(16.0)
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.label(
+                egui::RichText::new(if poll.multiselect {
+                    "Select one or more answers"
+                } else {
+                    "Select one answer"
                 })
-                .response;
-            let color = e.color.unwrap_or(0x1e1f22);
-            ui.painter().rect_filled(
-                egui::Rect::from_min_max(
-                    response.rect.min,
-                    egui::pos2(response.rect.left() + 4.0, response.rect.bottom()),
-                ),
-                2.0,
-                egui::Color32::from_rgb((color >> 16) as u8, (color >> 8) as u8, color as u8),
+                .small()
+                .color(theme::TEXT_MUTED),
+            );
+            ui.add_space(4.0);
+            for a in &poll.answers {
+                let pct = if total == 0 {
+                    0.0
+                } else {
+                    a.count as f32 / total as f32
+                };
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 38.0),
+                    egui::Sense::hover(),
+                );
+                let p = ui.painter();
+                p.rect_filled(rect, 6.0, theme::BG_INPUT);
+                p.rect_filled(
+                    egui::Rect::from_min_size(
+                        rect.min,
+                        egui::vec2(rect.width() * pct, rect.height()),
+                    ),
+                    6.0,
+                    if a.me {
+                        theme::BLURPLE_SOFT
+                    } else {
+                        theme::BG_SELECTED
+                    },
+                );
+                if a.me {
+                    p.rect_stroke(
+                        rect,
+                        6.0,
+                        egui::Stroke::new(1.5, theme::BLURPLE),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let label = match &a.emoji {
+                    Some(e) => format!("{e}  {}", a.text),
+                    None => a.text.clone(),
+                };
+                p.text(
+                    rect.left_center() + egui::vec2(12.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    egui::FontId::proportional(14.0),
+                    theme::TEXT_PRIMARY,
+                );
+                p.text(
+                    rect.right_center() - egui::vec2(12.0, 0.0),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{} votes  {:.0}%", a.count, pct * 100.0),
+                    egui::FontId::proportional(12.5),
+                    theme::TEXT_MUTED,
+                );
+                ui.add_space(4.0);
+            }
+            let status = if poll.finalized {
+                "Poll closed".to_string()
+            } else {
+                poll.expiry
+                    .as_deref()
+                    .map(|t| format!("Ends {}", markdown::format_timestamp(t)))
+                    .unwrap_or_default()
+            };
+            ui.label(
+                egui::RichText::new(format!("{total} votes  •  {status}"))
+                    .small()
+                    .color(theme::TEXT_MUTED),
             );
         });
-    }
+}
+
+/// Component buttons. Link buttons open their URL; interaction buttons are shown but inert.
+pub fn draw_buttons(
+    ui: &mut egui::Ui,
+    buttons: &[crate::model::ButtonComp],
+    actions: &mut Vec<MediaAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        for b in buttons {
+            let fill = match b.style {
+                1 => theme::BLURPLE,
+                3 => theme::ONLINE,
+                4 => theme::SNIPE_RED,
+                _ => theme::BG_SELECTED,
+            };
+            let mut text = match &b.emoji {
+                Some(e) if b.label.is_empty() => e.clone(),
+                Some(e) => format!("{e} {}", b.label),
+                None => b.label.clone(),
+            };
+            if b.url.is_some() {
+                text.push_str(&format!("  {}", crate::icons::ph::ARROW_SQUARE_OUT));
+            }
+            let resp = ui.add_enabled(
+                !b.disabled,
+                egui::Button::new(egui::RichText::new(text).color(theme::TEXT_PRIMARY))
+                    .fill(fill)
+                    .corner_radius(4)
+                    .min_size(egui::vec2(60.0, 32.0)),
+            );
+            match &b.url {
+                Some(url) => {
+                    if resp.on_hover_text(url).clicked() {
+                        actions.push(MediaAction::OpenUrl(url.clone()));
+                    }
+                }
+                None => {
+                    resp.on_hover_text(
+                        "Bot buttons need Discord's interaction API (not supported)",
+                    );
+                }
+            }
+        }
+    });
 }
 
 /// Render reaction pills + quick-react `+` button for a message.
@@ -427,9 +930,10 @@ pub fn draw_reactions(
     ui.push_id(message_id, |ui| {
         ui.horizontal_wrapped(|ui| {
             for reaction in reactions {
-                let texture = reaction
+                let url = reaction
                     .custom_url()
-                    .and_then(|url| cache.get_or_request(ctx, &url, images, cmds));
+                    .unwrap_or_else(|| crate::emoji::twemoji_url(&reaction.emoji_name));
+                let texture = cache.get_or_request(ctx, &url, images, cmds);
                 let text = format!("{} {}", reaction.emoji_name, reaction.count);
                 let mut button = if let Some(texture) = texture {
                     egui::Button::image_and_text(
@@ -465,7 +969,14 @@ pub fn draw_reactions(
             ui.menu_button("+", |ui| {
                 ui.horizontal(|ui| {
                     for emoji in QUICK_REACTIONS {
-                        if ui.button(*emoji).clicked() {
+                        let url = crate::emoji::twemoji_url(emoji);
+                        let button = match cache.get_or_request(ctx, &url, images, cmds) {
+                            Some(t) => {
+                                egui::Button::image(egui::Image::new((t, egui::vec2(22.0, 22.0))))
+                            }
+                            None => egui::Button::new(*emoji),
+                        };
+                        if ui.add(button.frame(false)).clicked() {
                             let me = reactions.iter().any(|r| r.api_key() == *emoji && r.me);
                             actions.push(MediaAction::ToggleReaction {
                                 message_id: message_id.into(),
@@ -642,6 +1153,19 @@ mod tests {
     }
 
     #[test]
+    fn media_tenor_still_maps_to_gif() {
+        assert_eq!(
+            tenor_gif_url("https://media.tenor.com/IuJqZX42rb0AAAAe/cat-headbutt.png").as_deref(),
+            Some("https://media.tenor.com/IuJqZX42rb0AAAAM/cat-headbutt.gif")
+        );
+        assert_eq!(
+            tenor_gif_url("https://media.tenor.com/IuJqZX42rb0AAAAM/cat.gif"),
+            None
+        );
+        assert_eq!(tenor_gif_url("https://cdn.discordapp.com/a.png"), None);
+    }
+
+    #[test]
     fn media_byte_units() {
         assert_eq!(format_bytes(84), "84 B");
         assert_eq!(format_bytes(512 * 1024), "512 KB");
@@ -807,6 +1331,53 @@ mod tests {
                 if url == "https://example.com/gif" && src == if thumbnail { "preview" } else { "image" })
             );
         }
+    }
+}
+
+/// Map a Tenor still (`media.tenor.com/<id+fmt>/<name>.png`) to its tiny-GIF rendition.
+fn tenor_gif_url(url: &str) -> Option<String> {
+    let start = url.find("media.tenor.com/")?;
+    let rest = &url[start + "media.tenor.com/".len()..];
+    let path = rest.split(['?', '#']).next()?;
+    let (id, file) = path.split_once('/')?;
+    if id.len() < 5 || file.to_ascii_lowercase().ends_with(".gif") {
+        return None;
+    }
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    Some(format!(
+        "https://media.tenor.com/{}M/{stem}.gif",
+        &id[..id.len() - 1]
+    ))
+}
+
+/// True if a filename or URL path ends in `.gif` (query string ignored).
+fn is_gif_url(url: &str) -> bool {
+    url.split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .ends_with(".gif")
+}
+
+/// "★" button that favorites a GIF, falling back to the decoded texture size.
+fn favorite_gif_button(
+    ui: &mut egui::Ui,
+    cache: &TextureCache,
+    url: &str,
+    src: &str,
+    size: Option<(u32, u32)>,
+    actions: &mut Vec<MediaAction>,
+) {
+    if ui.small_button("★").on_hover_text("Favorite GIF").clicked() {
+        let (width, height) = size
+            .or_else(|| cache.image_size(src).map(|s| (s.x as u32, s.y as u32)))
+            .unwrap_or((0, 0));
+        actions.push(MediaAction::FavoriteGif {
+            url: url.to_owned(),
+            src: src.to_owned(),
+            width,
+            height,
+        });
     }
 }
 

@@ -33,7 +33,7 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
     if data % 4 == 1
         || padding > 2
         || bytes[data..].iter().any(|&b| b != b'=')
-        || (padding > 0 && (bytes.len() % 4 != 0 || padding != (4 - data % 4) % 4))
+        || (padding > 0 && (!bytes.len().is_multiple_of(4) || padding != (4 - data % 4) % 4))
     {
         return Err("Invalid base64 length or padding".into());
     }
@@ -306,9 +306,83 @@ pub fn encode_favorite_gifs(gifs: &[FavoriteGif], original: Option<&[u8]>) -> St
     base64_encode(&out)
 }
 
+/// Replace PreloadedUserSettings.guild_folders (field 14), keeping every other field byte for byte.
+/// `original` is the base64 settings from GET settings-proto/1.
+pub fn encode_guild_folders(
+    folders: &[crate::model::GuildFolder],
+    original: &str,
+) -> Result<String, String> {
+    let bytes = base64_decode(original)?;
+    let mut out = Vec::new();
+    let mut reader = Reader::new(&bytes);
+    while let Some(field) = reader.next()? {
+        if field.number != 14 {
+            out.extend_from_slice(field.raw);
+        }
+    }
+    let mut group = Vec::new();
+    for f in folders {
+        let mut folder = Vec::new();
+        let mut ids = Vec::new();
+        for g in &f.guild_ids {
+            let id: u64 = g.parse().map_err(|_| format!("bad guild id {g}"))?;
+            ids.extend_from_slice(&id.to_le_bytes());
+        }
+        put_bytes(1, &ids, &mut folder);
+        if let Some(id) = f.id.as_deref().and_then(|s| s.parse::<i64>().ok()) {
+            let mut v = Vec::new();
+            put_varint(1 << 3, &mut v);
+            put_varint(id as u64, &mut v);
+            put_bytes(2, &v, &mut folder);
+        }
+        if let Some(name) = f.name.as_deref().filter(|n| !n.is_empty()) {
+            let mut v = Vec::new();
+            put_bytes(1, name.as_bytes(), &mut v);
+            put_bytes(3, &v, &mut folder);
+        }
+        if let Some(color) = f.color {
+            let mut v = Vec::new();
+            put_varint(1 << 3, &mut v);
+            put_varint(u64::from(color), &mut v);
+            put_bytes(4, &v, &mut folder);
+        }
+        put_bytes(1, &folder, &mut group);
+    }
+    put_bytes(14, &group, &mut out);
+    Ok(base64_encode(&out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guild_folders_replace_only_field_14() {
+        // field 11 (status) kept; old field 14 dropped.
+        let mut orig = Vec::new();
+        put_bytes(11, b"keep", &mut orig);
+        put_bytes(14, b"old", &mut orig);
+        let folders = vec![crate::model::GuildFolder {
+            id: Some("5".into()),
+            name: Some("F".into()),
+            color: Some(7),
+            guild_ids: vec!["1".into(), "2".into()],
+        }];
+        let enc =
+            base64_decode(&encode_guild_folders(&folders, &base64_encode(&orig)).unwrap()).unwrap();
+        let mut r = Reader::new(&enc);
+        let a = r.next().unwrap().unwrap();
+        assert_eq!((a.number, a.data), (11, &b"keep"[..]));
+        let b = r.next().unwrap().unwrap();
+        assert_eq!(b.number, 14);
+        assert!(r.next().unwrap().is_none());
+        let folder = Reader::new(b.data).next().unwrap().unwrap();
+        assert_eq!(folder.number, 1);
+        let mut fr = Reader::new(folder.data);
+        let ids = fr.next().unwrap().unwrap();
+        assert_eq!(ids.data.len(), 16);
+        assert_eq!(fr.next().unwrap().unwrap().data, &[8, 5]);
+    }
 
     fn gif(url: &str, order: u32) -> FavoriteGif {
         FavoriteGif {

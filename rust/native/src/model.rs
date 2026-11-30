@@ -60,6 +60,10 @@ pub struct RoleInfo {
     pub name: String,
     pub color: u32, // 0 = no color
     pub position: i64,
+    /// Shown as its own group in the member list.
+    pub hoist: bool,
+    pub icon: Option<String>,
+    pub unicode_emoji: Option<String>,
 }
 
 impl RoleInfo {
@@ -89,8 +93,10 @@ pub enum ChanKind {
     Text,
     Announcement,
     Voice,
+    Stage,
     Thread,
     Forum,
+    Media,
     Dm,
     GroupDm,
 }
@@ -101,6 +107,8 @@ impl ChanKind {
             Self::Text => "#",
             Self::Announcement => "📢",
             Self::Voice => "🔊",
+            Self::Stage => "🎙",
+            Self::Media => "🖼",
             Self::Thread => "↳",
             Self::Forum => "💬",
             Self::Dm | Self::GroupDm => "@",
@@ -108,7 +116,17 @@ impl ChanKind {
     }
 
     pub fn is_text_readable(&self) -> bool {
-        !matches!(self, Self::Forum)
+        !matches!(self, Self::Forum | Self::Media)
+    }
+
+    /// Joinable voice-like channel (voice or stage).
+    pub fn is_voice(&self) -> bool {
+        matches!(self, Self::Voice | Self::Stage)
+    }
+
+    /// Forum or media channel: a list of posts (threads), not messages.
+    pub fn is_forum(&self) -> bool {
+        matches!(self, Self::Forum | Self::Media)
     }
 }
 
@@ -126,6 +144,48 @@ pub struct Chan {
     pub unread: bool,
     pub mention_count: u32,
     pub nsfw: bool,
+    /// Parent text/forum channel for threads; category id for normal channels.
+    pub parent_id: Option<String>,
+    /// Forum posts: message count and archived flag.
+    pub message_count: u32,
+    pub archived: bool,
+}
+
+/// Insert a channel into its guild: threads go right under their parent channel.
+pub fn place_channel(g: &mut Guild, chan: Chan) {
+    if chan.kind == ChanKind::Thread {
+        if let Some(parent) = chan.parent_id.clone() {
+            for sec in &mut g.sections {
+                if let Some(pos) = sec.channels.iter().position(|c| c.id == parent) {
+                    let mut at = pos + 1;
+                    while at < sec.channels.len()
+                        && sec.channels[at].kind == ChanKind::Thread
+                        && sec.channels[at].parent_id.as_deref() == Some(parent.as_str())
+                    {
+                        at += 1;
+                    }
+                    sec.channels.insert(at, chan);
+                    return;
+                }
+            }
+        }
+    }
+    let idx = g
+        .sections
+        .iter()
+        .position(|s| s.id.is_some() && s.id == chan.parent_id)
+        .unwrap_or(0);
+    g.sections[idx].channels.push(chan);
+}
+
+/// Forum post list state for one forum/media channel.
+#[derive(Debug, Clone, Default)]
+pub struct ForumState {
+    pub loading: bool,
+    pub posts: Vec<Chan>,
+    /// First message preview per post id.
+    pub previews: HashMap<String, String>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -156,7 +216,7 @@ impl GuildEmoji {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuildFolder {
     pub id: Option<String>,
     pub name: Option<String>,
@@ -194,9 +254,47 @@ pub struct Guild {
     pub emojis: Vec<GuildEmoji>,
     pub unread: bool,
     pub mention_count: u32,
+    /// Discord's lazy member list (op 14): groups and members in display order.
+    pub member_list: Vec<ListItem>,
+    pub online_count: u32,
+    pub member_count: u32,
+    pub owner_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListItem {
+    /// Role id, "online" or "offline".
+    Group {
+        id: String,
+        count: u32,
+    },
+    Member(String),
 }
 
 impl Guild {
+    /// Display name of a member-list group.
+    pub fn group_name(&self, id: &str) -> String {
+        match id {
+            "online" => "Online".into(),
+            "offline" => "Offline".into(),
+            id => self
+                .roles
+                .get(id)
+                .map_or_else(|| id.to_owned(), |r| r.name.clone()),
+        }
+    }
+
+    /// Roles of a member, highest first (excluding @everyone).
+    pub fn member_roles(&self, role_ids: &[String]) -> Vec<&RoleInfo> {
+        let mut roles: Vec<&RoleInfo> = role_ids
+            .iter()
+            .filter_map(|r| self.roles.get(r))
+            .filter(|r| r.id != self.id)
+            .collect();
+        roles.sort_by_key(|r| std::cmp::Reverse(r.position));
+        roles
+    }
+
     pub fn role_color_for(&self, role_ids: &[String]) -> Option<[u8; 3]> {
         role_ids
             .iter()
@@ -256,6 +354,71 @@ pub struct Embed {
     pub timestamp: Option<String>,
     pub fields: Vec<EmbedField>,
     pub kind: String, // "rich", "image", "gifv", "video", "link", etc.
+    pub provider_name: Option<String>,
+    pub author_url: Option<String>,
+    pub footer_icon: Option<String>,
+    pub thumbnail_size: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Sticker {
+    pub id: String,
+    pub name: String,
+    /// 1 PNG, 2 APNG, 3 Lottie, 4 GIF.
+    pub format: u32,
+}
+
+impl Sticker {
+    pub fn url(&self) -> Option<String> {
+        match self.format {
+            3 => None,
+            4 => Some(format!(
+                "https://media.discordapp.net/stickers/{}.gif?size=160",
+                self.id
+            )),
+            _ => Some(format!(
+                "https://media.discordapp.net/stickers/{}.png?size=160",
+                self.id
+            )),
+        }
+    }
+}
+
+/// A forwarded message's snapshot.
+#[derive(Debug, Clone)]
+pub struct Forwarded {
+    pub content: String,
+    pub attachments: Vec<Attachment>,
+    pub embeds: Vec<Embed>,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PollAnswer {
+    pub id: u64,
+    pub text: String,
+    pub emoji: Option<String>,
+    pub count: u32,
+    pub me: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Poll {
+    pub question: String,
+    pub answers: Vec<PollAnswer>,
+    pub expiry: Option<String>,
+    pub finalized: bool,
+    pub multiselect: bool,
+}
+
+/// A message component button (link buttons open their URL).
+#[derive(Debug, Clone)]
+pub struct ButtonComp {
+    pub label: String,
+    pub emoji: Option<String>,
+    pub url: Option<String>,
+    pub style: u32,
+    pub disabled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -322,6 +485,39 @@ pub struct Msg {
     pub ghost_ping: bool,
     pub edited: bool,
     pub edit_history: Vec<EditRevision>,
+    /// Discord message type (0 default, 19 reply, 7 join, 8 boost, 6 pin, ...).
+    pub kind: u32,
+    pub bot: bool,
+    pub stickers: Vec<Sticker>,
+    pub forwarded: Option<Forwarded>,
+    pub poll: Option<Poll>,
+    pub buttons: Vec<ButtonComp>,
+    /// "used /command" for slash command replies: (user name, command name).
+    pub interaction: Option<(String, String)>,
+}
+
+impl Msg {
+    /// System message text in Discord's wording, or None for normal messages.
+    pub fn system_text(&self) -> Option<String> {
+        let a = &self.author;
+        Some(match self.kind {
+            1 => format!("{a} added someone to the group."),
+            2 => format!("{a} removed someone from the group."),
+            3 => format!("{a} started a call."),
+            4 => format!("{a} changed the channel name: {}", self.content),
+            5 => format!("{a} changed the channel icon."),
+            6 => format!("{a} pinned a message to this channel."),
+            7 => format!("{a} joined the server."),
+            8 => format!("{a} just boosted the server!"),
+            9..=11 => format!("{a} just boosted the server! The server reached a new level."),
+            12 => format!("{a} added a channel to follow here."),
+            18 => format!("{a} started a thread: {}", self.content),
+            21 => "Thread starter message".to_string(),
+            24 => "AutoMod blocked a message.".to_string(),
+            46 => format!("{a}'s poll has closed."),
+            _ => return None,
+        })
+    }
 }
 
 impl Msg {
@@ -350,6 +546,8 @@ pub struct TypingEntry {
 
 pub enum ImgState {
     Ready(egui::ColorImage),
+    /// Animated GIF/WebP: frames with per-frame delay in milliseconds.
+    Animated(std::sync::Arc<Vec<(egui::ColorImage, u32)>>),
     Failed,
 }
 
@@ -494,8 +692,8 @@ impl VoiceState {
 
 /// Read-only resolution context passed to the markdown renderer for mentions.
 pub struct ResolveCtx<'a> {
-    pub users: &'a HashMap<String, String>,         // user_id -> display_name
-    pub channels: &'a HashMap<String, String>,      // channel_id -> name
+    pub users: &'a HashMap<String, String>, // user_id -> display_name
+    pub channels: &'a HashMap<String, String>, // channel_id -> name
     pub roles: &'a HashMap<String, (String, Option<[u8; 3]>)>, // role_id -> (name, rgb)
     pub me_id: Option<&'a str>,
 }
@@ -542,6 +740,9 @@ pub struct State {
     pub frecency_loaded: bool,
     pub gif_results: Vec<GifSearchItem>,
     pub gif_loading: bool,
+    pub forums: HashMap<String, ForumState>,
+    /// Custom status / activity line per user ("Playing X").
+    pub activities: HashMap<String, String>,
 }
 
 impl State {
@@ -583,6 +784,16 @@ pub enum GwCmd {
     },
     UpdatePresence {
         status: String,
+    },
+    /// Op 8: search a guild's members by name prefix (for @mention autocomplete).
+    SearchMembers {
+        guild_id: String,
+        query: String,
+    },
+    /// Op 14: subscribe to a guild channel's member list, typing and threads.
+    SubscribeGuild {
+        guild_id: String,
+        channel_id: String,
     },
 }
 
@@ -656,6 +867,10 @@ pub enum Cmd {
     SearchGifs(String),
     TrendingGifs,
     BackfillGuildIcons,
+    /// Fetch active posts of a forum/media channel.
+    LoadForum(String),
+    /// Sync the server rail order/folders to the account (settings-proto/1 field 14).
+    SaveGuildFolders(Vec<GuildFolder>),
 }
 
 // --- CDN & link helpers ---

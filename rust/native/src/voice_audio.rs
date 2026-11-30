@@ -218,9 +218,11 @@ impl AudioEngine {
 fn find_input_device(host: &cpal::Host, name: Option<&str>) -> Option<cpal::Device> {
     if let Some(target) = name {
         if let Ok(mut devs) = host.input_devices() {
-            if let Some(found) =
-                devs.find(|d| d.description().ok().is_some_and(|desc| desc.name() == target))
-            {
+            if let Some(found) = devs.find(|d| {
+                d.description()
+                    .ok()
+                    .is_some_and(|desc| desc.name() == target)
+            }) {
                 return Some(found);
             }
         }
@@ -231,9 +233,11 @@ fn find_input_device(host: &cpal::Host, name: Option<&str>) -> Option<cpal::Devi
 fn find_output_device(host: &cpal::Host, name: Option<&str>) -> Option<cpal::Device> {
     if let Some(target) = name {
         if let Ok(mut devs) = host.output_devices() {
-            if let Some(found) =
-                devs.find(|d| d.description().ok().is_some_and(|desc| desc.name() == target))
-            {
+            if let Some(found) = devs.find(|d| {
+                d.description()
+                    .ok()
+                    .is_some_and(|desc| desc.name() == target)
+            }) {
                 return Some(found);
             }
         }
@@ -269,7 +273,12 @@ impl CaptureAccumulator {
         if self.src_rate == DISCORD_SAMPLE_RATE {
             self.pending_48k.extend_from_slice(&stereo_src);
         } else {
-            resample_stereo_linear(&stereo_src, self.src_rate, DISCORD_SAMPLE_RATE, &mut self.pending_48k);
+            resample_stereo_linear(
+                &stereo_src,
+                self.src_rate,
+                DISCORD_SAMPLE_RATE,
+                &mut self.pending_48k,
+            );
         }
 
         while self.pending_48k.len() >= FRAME_INTERLEAVED_LEN {

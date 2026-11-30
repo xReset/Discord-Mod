@@ -108,6 +108,67 @@ fn decode_image(bytes: &[u8], downscale: bool) -> Result<egui::ColorImage, Strin
     ))
 }
 
+const MAX_ANIM_FRAMES: usize = 200;
+const MAX_ANIM_SIDE: u32 = 480;
+
+/// Decode every frame of an animated GIF/WebP. Returns None for still images.
+fn decode_animation(bytes: &[u8]) -> Option<Vec<(egui::ColorImage, u32)>> {
+    use image::AnimationDecoder;
+    let cursor = std::io::Cursor::new(bytes);
+    let frames: Vec<image::Frame> = match image::guess_format(bytes).ok()? {
+        image::ImageFormat::Gif => image::codecs::gif::GifDecoder::new(cursor)
+            .ok()?
+            .into_frames()
+            .take(MAX_ANIM_FRAMES)
+            .collect::<Result<_, _>>()
+            .ok()?,
+        image::ImageFormat::WebP => {
+            let decoder = image::codecs::webp::WebPDecoder::new(cursor).ok()?;
+            if !decoder.has_animation() {
+                return None;
+            }
+            decoder
+                .into_frames()
+                .take(MAX_ANIM_FRAMES)
+                .collect::<Result<_, _>>()
+                .ok()?
+        }
+        _ => return None,
+    };
+    if frames.len() < 2 {
+        return None;
+    }
+    Some(
+        frames
+            .into_iter()
+            .map(|frame| {
+                let (num, den) = frame.delay().numer_denom_ms();
+                // Browsers clamp tiny GIF delays to 100 ms; match that.
+                let ms = if den == 0 { 100 } else { num / den };
+                let ms = if ms < 20 { 100 } else { ms };
+                let mut buf = image::DynamicImage::ImageRgba8(frame.into_buffer());
+                if buf.width() > MAX_ANIM_SIDE || buf.height() > MAX_ANIM_SIDE {
+                    buf = buf.thumbnail(MAX_ANIM_SIDE, MAX_ANIM_SIDE);
+                }
+                let rgba = buf.to_rgba8();
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [rgba.width() as usize, rgba.height() as usize],
+                    &rgba,
+                );
+                (img, ms)
+            })
+            .collect(),
+    )
+}
+
+/// Decode to an animated state when possible, otherwise a still image.
+fn decode_state(bytes: &[u8]) -> Result<ImgState, String> {
+    if let Some(frames) = decode_animation(bytes) {
+        return Ok(ImgState::Animated(Arc::new(frames)));
+    }
+    decode_image(bytes, true).map(ImgState::Ready)
+}
+
 fn is_pinned_icon_url(url: &str) -> bool {
     url.contains("cdn.discordapp.com/icons/")
 }
@@ -196,19 +257,24 @@ fn disk_cache_path(url: &str) -> Option<std::path::PathBuf> {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     url.hash(&mut h);
     let base = std::env::var_os("LOCALAPPDATA")?;
-    Some(std::path::PathBuf::from(base).join("dcmod-native").join("img").join(format!("{:016x}", h.finish())))
+    Some(
+        std::path::PathBuf::from(base)
+            .join("dcmod-native")
+            .join("img")
+            .join(format!("{:016x}", h.finish())),
+    )
 }
 
-async fn decode_off_thread(bytes: Vec<u8>) -> (Vec<u8>, Result<egui::ColorImage, String>) {
+async fn decode_off_thread(bytes: Vec<u8>) -> (Vec<u8>, Result<ImgState, String>) {
     tokio::task::spawn_blocking(move || {
-        let r = decode_image(&bytes, true);
+        let r = decode_state(&bytes);
         (bytes, r)
     })
     .await
     .unwrap_or_else(|e| (Vec::new(), Err(e.to_string())))
 }
 
-async fn download_and_decode_image(http: &Client, url: &str) -> Result<egui::ColorImage, String> {
+async fn download_and_decode_image(http: &Client, url: &str) -> Result<ImgState, String> {
     let cache = disk_cache_path(url);
     if let Some(path) = &cache {
         if let Ok(bytes) = tokio::fs::read(path).await {
@@ -305,14 +371,59 @@ pub async fn run_rest(
                 tokio::spawn(async move {
                     let _permit = sem.acquire_owned().await;
                     let result = download_and_decode_image(&http, &url).await;
-                    let image = match &result {
-                        Ok(image) => ImgState::Ready(image.clone()),
+                    let image = match result {
+                        Ok(image) => image,
                         Err(e) => {
                             logger::warn("media", format!("image load failed: {url} -> {e}"));
                             ImgState::Failed
                         }
                     };
                     cache_image(&mut st.lock().unwrap(), url, image);
+                    ctx.request_repaint();
+                });
+                continue;
+            }
+            Cmd::Send {
+                channel_id,
+                content,
+                reply_to,
+                uploads,
+            } => {
+                // Own task: a send must never wait behind slow queued REST work.
+                let (http, token, st, ctx) = (http.clone(), token.clone(), st.clone(), ctx.clone());
+                tokio::spawn(async move {
+                    let result = async {
+                        let resp =
+                            send_request(&http, &token, &channel_id, content, reply_to, uploads)?
+                                .send()
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        let status = resp.status();
+                        if !status.is_success() {
+                            let body = resp.text().await.unwrap_or_default();
+                            return Err(format!(
+                                "send HTTP {status}: {}",
+                                body.chars().take(300).collect::<String>()
+                            ));
+                        }
+                        // Show our message now; the gateway echo is deduplicated by id.
+                        if let Ok(msg) = resp.json::<Value>().await {
+                            crate::gateway::handle_dispatch(
+                                &mut st.lock().unwrap(),
+                                "MESSAGE_CREATE",
+                                &msg,
+                            );
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    match result {
+                        Ok(()) => logger::info("rest", format!("sent message to {channel_id}")),
+                        Err(e) => {
+                            logger::warn("rest", &e);
+                            st.lock().unwrap().status = format!("Send failed: {e}");
+                        }
+                    }
                     ctx.request_repaint();
                 });
                 continue;
@@ -344,7 +455,7 @@ pub async fn run_rest(
                 continue;
             }
             cmd => {
-        let result: Result<(), String> = async {
+                let result: Result<(), String> = async {
             match cmd {
                 Cmd::Load(_) | Cmd::LoadBefore(_, _) | Cmd::LoadPins(_) => {
                     let (channel, before, pins) = match cmd {
@@ -396,19 +507,6 @@ pub async fn run_rest(
                         );
                     }
                 }
-                Cmd::Send {
-                    channel_id,
-                    content,
-                    reply_to,
-                    uploads,
-                } => {
-                    send_request(&http, &token, &channel_id, content, reply_to, uploads)?
-                        .send()
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .error_for_status()
-                        .map_err(|e| e.to_string())?;
-                }
                 Cmd::Edit {
                     channel_id,
                     message_id,
@@ -445,6 +543,76 @@ pub async fn run_rest(
                         st.lock().unwrap().own_deletes.remove(&message_id);
                     }
                     result.map_err(|e| e.to_string())?;
+                }
+                Cmd::SaveGuildFolders(folders) => {
+                    let body: Value = request(&http, &token, Method::GET, "/users/@me/settings-proto/1")
+                        .send()
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .error_for_status()
+                        .map_err(|e| e.to_string())?
+                        .json()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let original = body["settings"].as_str().ok_or("no settings in response")?;
+                    let encoded = frecency::encode_guild_folders(&folders, original)?;
+                    request(&http, &token, Method::PATCH, "/users/@me/settings-proto/1")
+                        .json(&json!({"settings": encoded}))
+                        .send()
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .error_for_status()
+                        .map_err(|e| e.to_string())?;
+                    logger::info("guilds", format!("synced {} rail entries to Discord", folders.len()));
+                }
+                Cmd::LoadForum(forum_id) => {
+                    st.lock().unwrap().forums.entry(forum_id.clone()).or_default().loading = true;
+                    let path = format!(
+                        "/channels/{forum_id}/threads/search?archived=false&sort_by=last_message_time&sort_order=desc&limit=25"
+                    );
+                    let fetched = async {
+                        request(&http, &token, Method::GET, &path)
+                            .send()
+                            .await?
+                            .error_for_status()?
+                            .json::<Value>()
+                            .await
+                    }
+                    .await;
+                    let mut state = st.lock().unwrap();
+                    match fetched {
+                        Ok(v) => {
+                            let gid = state
+                                .guilds
+                                .iter()
+                                .find(|g| g.sections.iter().any(|s| s.channels.iter().any(|c| c.id == forum_id)))
+                                .map(|g| g.id.clone());
+                            let posts: Vec<_> = v["threads"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|t| crate::gateway::channel(t, gid.as_deref(), &mut state))
+                                .collect();
+                            let previews = v["first_messages"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|m| {
+                                    Some((m["channel_id"].as_str()?.to_owned(), m["content"].as_str()?.to_owned()))
+                                })
+                                .collect();
+                            let f = state.forums.entry(forum_id).or_default();
+                            f.loading = false;
+                            f.error = None;
+                            f.posts = posts;
+                            f.previews = previews;
+                        }
+                        Err(e) => {
+                            let f = state.forums.entry(forum_id).or_default();
+                            f.loading = false;
+                            f.error = Some(e.to_string());
+                        }
+                    }
                 }
                 Cmd::CloseDm(channel) => {
                     request(
@@ -658,16 +826,16 @@ pub async fn run_rest(
                         ),
                     );
                 }
-                Cmd::Image(_) | Cmd::RetryImage(_) | Cmd::CopyImageUrl { .. } => unreachable!(),
+                Cmd::Image(_) | Cmd::RetryImage(_) | Cmd::CopyImageUrl { .. } | Cmd::Send { .. } => unreachable!(),
             }
             Ok(())
         }
         .await;
-        if let Err(error) = result {
-            logger::warn("rest", &error);
-            st.lock().unwrap().status = format!("REST: {error}");
-        }
-        ctx.request_repaint();
+                if let Err(error) = result {
+                    logger::warn("rest", &error);
+                    st.lock().unwrap().status = format!("REST: {error}");
+                }
+                ctx.request_repaint();
             }
         }
     }
@@ -844,6 +1012,24 @@ mod tests {
             [3200, 100]
         );
         assert!(decode_image(b"not an image", true).is_err());
+        let mut gif = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif);
+            for v in [0u8, 255] {
+                let buf = image::RgbaImage::from_pixel(4, 4, image::Rgba([v, v, v, 255]));
+                enc.encode_frame(image::Frame::from_parts(
+                    buf,
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(50, 1),
+                ))
+                .unwrap();
+            }
+        }
+        let frames = decode_animation(&gif).expect("animated gif");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].1, 50);
+        assert!(matches!(decode_state(&gif), Ok(ImgState::Animated(_))));
     }
 
     #[test]

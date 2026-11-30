@@ -229,7 +229,10 @@ pub fn parse_ip_discovery_response(pkt: &[u8]) -> Result<(String, u16), String> 
         return Err(format!("unexpected IP discovery type {kind}"));
     }
     let ip_field = &pkt[8..72];
-    let nul = ip_field.iter().position(|&b| b == 0).unwrap_or(ip_field.len());
+    let nul = ip_field
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(ip_field.len());
     let ip = std::str::from_utf8(&ip_field[..nul])
         .map_err(|_| "invalid UTF-8 IP in discovery response".to_string())?
         .trim()
@@ -330,6 +333,9 @@ mod tests {
             EncryptionMode::negotiate(&[MODE_XCHACHA20.into()]),
             Some(EncryptionMode::XChaCha20Poly1305Rtpsize)
         );
-        assert_eq!(EncryptionMode::negotiate(&["xsalsa20_poly1305".into()]), None);
+        assert_eq!(
+            EncryptionMode::negotiate(&["xsalsa20_poly1305".into()]),
+            None
+        );
     }
 }

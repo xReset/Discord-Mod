@@ -351,6 +351,7 @@ pub fn render_markdown(
     override_color: Option<egui::Color32>,
     msg_id: &str,
     revealed_spoilers: &mut HashSet<String>,
+    tex: &mut dyn FnMut(&str) -> Option<egui::TextureId>,
 ) -> Option<String> {
     let color = override_color.unwrap_or(egui::Color32::from_rgb(242, 243, 245));
     let mut clicked = None;
@@ -379,12 +380,70 @@ pub fn render_markdown(
             ),
             MdBlock::Paragraph(spans) | MdBlock::BlockQuote(spans) => (spans, 14.0),
         };
+        // Discord "jumbo" emoji: a message of only emoji (up to 30) renders them at 48px.
+        let jumbo = blocks.len() == 1 && {
+            let mut count = 0;
+            let only = spans.iter().all(|sp| match sp {
+                MdSpan::CustomEmoji { .. } => {
+                    count += 1;
+                    true
+                }
+                MdSpan::Text(t) => crate::emoji::segments(t).iter().all(|seg| match seg {
+                    crate::emoji::Seg::Emoji(_) => {
+                        count += 1;
+                        true
+                    }
+                    crate::emoji::Seg::Text(t) => t.trim().is_empty(),
+                }),
+                _ => false,
+            });
+            only && (1..=30).contains(&count)
+        };
+        let emoji_size = if jumbo {
+            48.0
+        } else {
+            (size * 1.45_f32).max(20.0)
+        };
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             if matches!(block, MdBlock::BlockQuote(_)) {
                 ui.label(egui::RichText::new("▎ ").color(color));
             }
             for span in spans {
+                if let MdSpan::CustomEmoji { name, id, animated } = span {
+                    let ext = if *animated { "gif" } else { "png" };
+                    let url = format!("https://cdn.discordapp.com/emojis/{id}.{ext}?size=96");
+                    draw_emoji(ui, &url, &format!(":{name}:"), emoji_size, color, tex);
+                    continue;
+                }
+                let splittable = matches!(
+                    span,
+                    MdSpan::Text(_)
+                        | MdSpan::Bold(_)
+                        | MdSpan::Italic(_)
+                        | MdSpan::BoldItalic(_)
+                        | MdSpan::Underline(_)
+                        | MdSpan::Strike(_)
+                );
+                if splittable && crate::emoji::has_emoji(&span_text(span)) {
+                    let text = span_text(span);
+                    for seg in crate::emoji::segments(&text) {
+                        match seg {
+                            crate::emoji::Seg::Emoji(e) => draw_emoji(
+                                ui,
+                                &crate::emoji::twemoji_url(e),
+                                e,
+                                emoji_size,
+                                color,
+                                tex,
+                            ),
+                            crate::emoji::Seg::Text(t) => {
+                                render_text_span(ui, &with_text(span, t), color, size, &mut clicked)
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if let MdSpan::Spoiler(text) = span {
                     let key = format!("{msg_id}:{spoiler_idx}");
                     spoiler_idx += 1;
@@ -406,33 +465,8 @@ pub fn render_markdown(
                             revealed_spoilers.insert(key);
                         }
                     }
-                } else if matches!(span, MdSpan::Bold(_) | MdSpan::BoldItalic(_)) {
-                    let mut text = egui::RichText::new(span_text(span))
-                        .strong()
-                        .size(size)
-                        .color(color);
-                    if matches!(span, MdSpan::BoldItalic(_)) {
-                        text = text.italics();
-                    }
-                    ui.label(text);
                 } else {
-                    let mut job = egui::text::LayoutJob::default();
-                    append_span(&mut job, span, color, size);
-                    let is_link = matches!(span, MdSpan::Link { .. });
-                    let response = ui.add(egui::Label::new(job).sense(if is_link {
-                        egui::Sense::click()
-                    } else {
-                        egui::Sense::hover()
-                    }));
-                    if let MdSpan::Link { url, .. } = span {
-                        if response
-                            .on_hover_text(url)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            clicked = Some(url.clone());
-                        }
-                    }
+                    render_text_span(ui, span, color, size, &mut clicked);
                 }
             }
         });
@@ -440,6 +474,78 @@ pub fn render_markdown(
     clicked
 }
 
+fn render_text_span(
+    ui: &mut egui::Ui,
+    span: &MdSpan,
+    color: egui::Color32,
+    size: f32,
+    clicked: &mut Option<String>,
+) {
+    if matches!(span, MdSpan::Bold(_) | MdSpan::BoldItalic(_)) {
+        let mut text = egui::RichText::new(span_text(span))
+            .strong()
+            .size(size)
+            .color(color);
+        if matches!(span, MdSpan::BoldItalic(_)) {
+            text = text.italics();
+        }
+        ui.label(text);
+    } else {
+        let mut job = egui::text::LayoutJob::default();
+        append_span(&mut job, span, color, size);
+        let is_link = matches!(span, MdSpan::Link { .. });
+        let response = ui.add(egui::Label::new(job).sense(if is_link {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        }));
+        if let MdSpan::Link { url, .. } = span {
+            if response
+                .on_hover_text(url)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                *clicked = Some(url.clone());
+            }
+        }
+    }
+}
+
+fn with_text(span: &MdSpan, t: &str) -> MdSpan {
+    let t = t.to_string();
+    match span {
+        MdSpan::Bold(_) => MdSpan::Bold(t),
+        MdSpan::Italic(_) => MdSpan::Italic(t),
+        MdSpan::BoldItalic(_) => MdSpan::BoldItalic(t),
+        MdSpan::Underline(_) => MdSpan::Underline(t),
+        MdSpan::Strike(_) => MdSpan::Strike(t),
+        _ => MdSpan::Text(t),
+    }
+}
+
+/// Draw one emoji image inline; falls back to its text while the image loads or if it fails.
+pub fn draw_emoji(
+    ui: &mut egui::Ui,
+    url: &str,
+    alt: &str,
+    size: f32,
+    color: egui::Color32,
+    tex: &mut dyn FnMut(&str) -> Option<egui::TextureId>,
+) {
+    match tex(url) {
+        Some(id) => {
+            ui.add_space(1.0);
+            ui.add(egui::Image::new((id, egui::vec2(size, size))))
+                .on_hover_text(alt);
+            ui.add_space(1.0);
+        }
+        None => {
+            ui.label(egui::RichText::new(alt).size(size * 0.8).color(color));
+        }
+    }
+}
+
+#[cfg(test)]
 /// Convenience helper for plain LayoutJob rendering (e.g. embed fields/descriptions).
 pub fn message_job(
     content: &str,
@@ -768,8 +874,14 @@ mod tests {
                 let _ = ctx.run(input, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         target = ui.cursor().min + egui::vec2(5.0, 5.0);
-                        clicked =
-                            render_markdown(ui, blocks, Some(egui::Color32::RED), "msg", revealed);
+                        clicked = render_markdown(
+                            ui,
+                            blocks,
+                            Some(egui::Color32::RED),
+                            "msg",
+                            revealed,
+                            &mut |_| None,
+                        );
                     });
                 });
                 (clicked, target)
