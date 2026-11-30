@@ -212,6 +212,9 @@ try {
   });
 } catch (e) {}
 
+// Install before Discord loads its local RPC backend.
+require("./rpc-filter").installRpcFilter((message) => logLine(1, message));
+
 // Hand control to the original, untouched Discord app.
 require(${ORIG});
 `.trimStart();
@@ -241,6 +244,9 @@ try {
 } catch (e) {
   console.error("[DCMod] window-control bridge failed:", e);
 }
+
+// Some builds load the RPC backend through DiscordNative in this process.
+require("./rpc-filter").installRpcFilter((message) => console.log(message));
 
 // 1) Run Discord's real preload so DiscordNative / window APIs exist.
 //    Prefer the per-window arg (race-free); fall back to the env var.
@@ -272,6 +278,7 @@ try {
   fs.mkdirSync(tmpDir, { recursive: true });
   fs.writeFileSync(path.join(tmpDir, "index.js"), indexJs);
   fs.writeFileSync(path.join(tmpDir, "preload.js"), preloadJs);
+  fs.copyFileSync(path.join(__dirname, "src", "rpc-filter.js"), path.join(tmpDir, "rpc-filter.js"));
   fs.writeFileSync(path.join(tmpDir, "package.json"), JSON.stringify(pkg, null, 2));
 }
 

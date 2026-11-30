@@ -8,6 +8,8 @@ Features today:
   instead of vanishing. Messages *you* delete still vanish normally. Shift+right-click a red one to drop it.
 - **Telemetry blocking** — Discord analytics / metrics / Sentry crash-reports dropped at both the Flux
   `TRACK` dispatch and the network layer (fetch / XHR / sendBeacon). On by default.
+- **Hexed Rich Presence filter** — rejects Hexed's app ID (`1481673931630055622`) on Discord's local
+  IPC backend. Registered Games and other app IDs are unaffected.
 - **Fast UI** — collapses Discord's transition tweens to ~instant (menus, channel switches, popouts).
   Snappier *and* fewer composited frames (less GPU). On by default.
 - **Media warmup** — GIF CDN connects at boot; untouched file-backed videos start full buffering on
@@ -15,7 +17,7 @@ Features today:
 - **Copy Avatar** — adds a native-looking item to the user context menu that copies a hi-res avatar PNG
   to your clipboard. In a server where they have a server-specific pfp you get both *Copy Server Avatar*
   and *Copy Avatar*.
-- **Window-control fix** — on this frozen build Discord's own titlebar **minimize / maximize / close**
+- **Window-control fix** — on affected builds Discord's own titlebar **minimize / maximize / close**
   buttons are dead (its renderer→main IPC for window controls no-ops). We route those clicks through
   our own bridge (preload `ipcRenderer` → shim `ipcMain` → `win.minimize()/maximize()/close()`) so they work.
 - **Disable min size** — Discord Stable locks the main window at **940×500**. We zero constructor
@@ -108,24 +110,20 @@ one glance confirms every subsystem hooked (check it first if something seems of
 ## Iterate
 
 Edit `src/renderer/renderer.js`, then **fully restart Discord**. No re-install needed — the
-preload reads the file fresh on every launch.
+preload reads the file fresh on every launch. Edits to `install.js` or `src/rpc-filter.js` require
+fully quitting Discord and rerunning `node install.js`. Use `tools\restart.ps1` from an elevated
+terminal: it relaunches via desktop Explorer so PowerToys shortcuts still reach Discord.
 
-## Auto-update is frozen
+## Discord updates
 
-Discord's Squirrel updater installs each update as a new `app-<version>` folder and deletes the old
-one — which wipes the patched `app.asar`. `tools/freeze-version.ps1` denies the user the
-create-folder right on `%LOCALAPPDATA%\Discord`, so updates can't land and Discord keeps launching
-the modded build. Current frozen build: `app-1.0.9248` (observed 2026-07-22).
-
-**To update on purpose (the only way it updates):**
-1. `tools\unfreeze-version.ps1`
-2. Launch Discord, let it update; then fully quit.
-3. `node install.js` (re-patch the new version).
-4. `tools\freeze-version.ps1` (re-block).
+Last verified: Discord Stable x64 `1.0.9270` (2026-11-27). A Discord host update replaces the patched
+`app.asar`. After an update, fully quit Discord, run `node install.js`, then relaunch and check the
+fresh `ready`, `health`, and `Hexed Rich Presence filter active` lines in `logs/discord-console.log`.
+If the legacy freeze was enabled manually, lift it with `tools\unfreeze-version.ps1` before updating.
 
 ## Uninstall
 
-- Quit Discord, `tools\unfreeze-version.ps1` (lift the freeze), `node uninstall.js`, restart.
+- Quit Discord, lift the legacy freeze if enabled (`tools\unfreeze-version.ps1`), run `node uninstall.js`, restart.
 
 ## Caveats
 

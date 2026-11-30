@@ -593,10 +593,30 @@
   // MessageStore + current-user id — resolved lazily (used by edit-snipe/ghost-ping).
   let _MessageStore = null;
   function _msgStore() {
-    if (!_MessageStore || typeof _MessageStore.getMessage !== "function") {
-      _MessageStore = findByPropsAll("getMessage", "getMessages");
+    if (_MessageStore) return _MessageStore;
+    // Locale formatters also expose getMessage/getMessages. Match the Flux store
+    // name, including named exports, before trusting its cache or message data.
+    for (const r of allRequires()) {
+      for (const id in r.c) {
+        let exp;
+        try { exp = r.c[id] && r.c[id].exports; } catch (e) { continue; }
+        if (!exp) continue;
+        const candidates = [exp];
+        for (const key of Object.keys(exp)) {
+          try { candidates.push(exp[key]); } catch (e) {}
+        }
+        for (const store of candidates) {
+          try {
+            if (store && typeof store.getName === "function" && store.getName() === "MessageStore" &&
+                typeof store.getMessage === "function" && typeof store.getMessages === "function") {
+              _MessageStore = store;
+              return store;
+            }
+          } catch (e) {}
+        }
+      }
     }
-    return _MessageStore;
+    return null;
   }
   function _selfId() {
     try {
@@ -849,7 +869,7 @@
         return false;
       }
       // Channel retain (warm-fetch on return): when revisiting a recent channel whose
-      // MessageStore looks empty/thin, fire Discord's own fetch immediately. Does NOT
+      // MessageStore is empty, schedule a fetch after native selection finishes. Does NOT
       // fight store eviction / rehydrate fake bundles (stale/memory risk — see PLAN).
       if (type === "CHANNEL_SELECT") {
         if (_retain) _onChannelSelect(action);
@@ -1355,12 +1375,12 @@
   // Channel retain — warm-fetch on return (safe stand-in for MessageStore pinning).
   // True "pin last N ChannelMessages bundles" fights Discord eviction → stale/memory
   // risk (AGENT_NOTES). Instead: remember the last RETAIN_CAP channel ids; on
-  // CHANNEL_SELECT back to one of them, if getMessages looks empty/thin, call the
+  // CHANNEL_SELECT back to one of them, if getMessages is empty and not loading, call the
   // same fetchMessages Discord uses so back/forward feels instant. Toggle: DCMod.retain.
   // ---------------------------------------------------------------------------
   let _retain = _settings.retain !== false;
   const RETAIN_CAP = 8;
-  const RETAIN_WARM_MIN = 10; // if fewer than this many msgs cached, warm-fetch
+  let _retainTimer = null;
   const _recentChannels = []; // LRU (oldest at [0])
 
   function _touchRecent(channelId) {
@@ -1375,15 +1395,17 @@
   function _channelMsgCount(channelId) {
     try {
       const s = _msgStore();
+      if (!s) return null;
       const b = s && s.getMessages && s.getMessages(channelId);
       if (!b) return 0;
+      if (b.loading) return null; // native request already in flight
       if (typeof b.length === "number") return b.length;
       if (typeof b.size === "number") return b.size;
       if (typeof b.getSize === "function") return b.getSize();
       if (b._array && typeof b._array.length === "number") return b._array.length;
-      return 0;
+      return null; // unknown bundle shape: do not guess that the cache is empty
     } catch (e) {
-      return 0;
+      return null;
     }
   }
 
@@ -1394,12 +1416,16 @@
       const id = String(channelId);
       const wasRecent = _recentChannels.indexOf(id) >= 0;
       _touchRecent(id);
+      clearTimeout(_retainTimer);
+      _retainTimer = null;
       if (!wasRecent) return; // first visit this session — Discord fetches normally
-      if (_channelMsgCount(id) >= RETAIN_WARM_MIN) return; // already warm
-      const MF = _fetchAction();
-      if (!MF || typeof MF.fetchMessages !== "function") return;
-      MF.fetchMessages({ channelId: id, limit: 50 });
-      if (DEBUG) log("retain warm-fetch channel=" + id);
+      // fetchMessages dispatches Flux actions itself. Never invoke it from inside
+      // CHANNEL_SELECT's interceptor; let native handlers update loading/cache.
+      _retainTimer = setTimeout(() => {
+        _retainTimer = null;
+        const cur = location.pathname.match(/\/channels\/[^/]+\/(\d+)/);
+        if (_retain && cur && cur[1] === id) _warmChannel(id);
+      }, 0);
     } catch (e) {
       if (DEBUG) warn("retain warm-fetch failed", String(e));
     }
@@ -1422,29 +1448,57 @@
   const PREFETCH_INTENT_MS = 150;
 
   function _fetchAction() {
-    if (!_MessageFetch || typeof _MessageFetch.fetchMessages !== "function") {
-      _MessageFetch = findByPropsAll("fetchMessages") || null;
+    function isAction(value) {
+      try {
+        return value && Object.prototype.hasOwnProperty.call(value, "fetchMessages") &&
+          typeof value.fetchMessages === "function";
+      } catch (e) { return false; }
     }
-    return _MessageFetch;
+    if (isAction(_MessageFetch)) return _MessageFetch;
+    // Translation proxies manufacture a function for every property name.
+    // Require an actual method, and include minified named exports (e.g. Z).
+    for (const r of allRequires()) {
+      for (const id of Object.keys(r.c || {})) {
+        let exp;
+        try { exp = r.c[id] && r.c[id].exports; } catch (e) { continue; }
+        if (!exp) continue;
+        if (isAction(exp)) return (_MessageFetch = exp);
+        for (const key of Object.keys(exp)) {
+          try {
+            if (isAction(exp[key])) return (_MessageFetch = exp[key]);
+          } catch (e) {}
+        }
+      }
+    }
+    return (_MessageFetch = null);
   }
 
-  function _prefetchChannel(channelId) {
-    if (!_prefetch || !channelId) return;
+  function _warmChannel(channelId) {
+    if (!channelId || _channelMsgCount(channelId) !== 0) return;
     const now = Date.now();
     const last = _prefetched.get(channelId);
     if (last && now - last < PREFETCH_TTL) return; // recently prefetched → skip
-    const cur = location.pathname.match(/\/channels\/[^/]+\/(\d+)/);
-    if (cur && cur[1] === channelId) return; // already viewing this channel
     const MF = _fetchAction();
     if (!MF) return;
     _prefetched.set(channelId, now);
     if (_prefetched.size > 200) _prefetched.delete(_prefetched.keys().next().value); // bound
     try {
-      MF.fetchMessages({ channelId: channelId, limit: 50 });
-      if (DEBUG) log("prefetch channel=" + channelId);
+      Promise.resolve(MF.fetchMessages({ channelId: channelId, limit: 50 })).catch((e) => {
+        _prefetched.delete(channelId);
+        if (DEBUG) warn("warm-fetch failed", String(e));
+      });
+      if (DEBUG) log("warm-fetch channel=" + channelId);
     } catch (e) {
-      if (DEBUG) warn("prefetch failed", String(e));
+      _prefetched.delete(channelId);
+      if (DEBUG) warn("warm-fetch failed", String(e));
     }
+  }
+
+  function _prefetchChannel(channelId) {
+    if (!_prefetch || !channelId) return;
+    const cur = location.pathname.match(/\/channels\/[^/]+\/(\d+)/);
+    if (cur && cur[1] === channelId) return; // already viewing this channel
+    _warmChannel(channelId);
   }
 
   function installHoverPrefetch() {

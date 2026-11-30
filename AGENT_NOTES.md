@@ -15,8 +15,15 @@
 > 4. This is the **scratch/quirks log**. `DiscordMod.md` = overview, `PROGRESS.md` = build status.
 >    Put durable internals knowledge here.
 
-**Current Discord build observed:** `app-1.0.9248` (Stable, Win11). Auto-update should stay FROZEN — see below.
-Observed 9248 on 2026-07-22 (docs previously tracked 9243). Re-run `node install.js` after quit to apply
+**Current Discord build verified:** `app-1.0.9270` (Stable x64, Win11, 2026-11-27). The official latest x64 installer points to the same build. No freeze applied during this reinstall.
+`discord_rpc/RPCIPC.js` loads Node `net` in the native preload. `src/rpc-filter.js` scopes the hook there and rejects Hexed's opcode-0 handshake before the web client can read it. Fresh boot logged `health ... build=1.0.9270`, the live Hexed handshake was blocked, and a local VRChat RPC handshake returned `READY` without publishing activity.
+
+**Earlier frozen builds:**
+Updated 9259→9262 on 2026-10-16: mandatory host update stalled on splash with
+`Host download failed ... Access is denied. (os error 5)` under the freeze ACL.
+Unfreeze→allow updater retry→quit→install→freeze→launch restored Friends window;
+fresh ready/health line reports all subsystems ok, build=1.0.9262. 29 tests + syntax checks pass.
+Updated 9254→9259 on 2026-09-24 (unfreeze→update→install→freeze; health all ok). Re-run `node install.js` after quit to apply
 shim changes from the maintenance pass. Internals notes from 9239/9243 still the working baseline until
 a health-line FAIL says otherwise.
 
@@ -510,3 +517,14 @@ bulk-delete mixed-batch trim. Each regex test asserts the renderer.js source sti
 - 2026-07-22: **Channel retain** = warm-fetch on `CHANNEL_SELECT` return to last-8 channels when store
   looks thin (`DCMod.retain`). Not a true MessageStore pin (eviction fight still deferred). GIF-favorites
   cache + offscreen autoplay throttle skipped (complexity / playback risk).
+- 2026-10-01 (1.0.9259): `getMessage/getMessages` property matching selected a locale formatter: live bundle keys `locale,ast`, count always 0. Resolve named Flux `MessageStore` through naturally executed named exports and cache it. Health now validates the store identity.
+- 2026-10-01: Return warm-fetch now runs after CHANNEL_SELECT dispatch, cancels obsolete selections, skips populated/loading/unknown bundles, shares 30s dedupe with hover-prefetch, and handles rejected fetch promises. Seven behavioral regression tests exercise renderer functions; 26 total tests and syntax checks pass. Final live health all green.
+- 2026-10-01: Active-use baseline recorded 63 long tasks / 9674ms blocked / 827ms worst frame gap over 30s. Post-fix idle recorded no long tasks, max gap 28ms; workloads differ, so these do not prove active hover lag resolved. Final 5s idle CPU sample 0.12% system-wide; all Discord processes total 1054MB working set. Temporary instrumentation removed. Windows accessibility exposed no buttons/links; computer-use node_repl unavailable. Remote-debugging launch rejected by automatic approval review; existing restart workflow succeeded.
+- 2026-10-07 (1.0.9259): Operator prohibits testing on physical Discord client. Continue with offline fixtures/source review; do not restart, navigate, inject probes, or change live settings for tests without explicit new authorization.
+- 2026-10-07: `_fetchAction()` also matched translation proxy: native log said `Requested message fetchMessages does not have a value ... [object Object]`. Require own `fetchMessages` function and scan naturally executed named exports; three new regression tests fail before fix, pass after. Total 29 tests pass; live health found action before operator stopped live testing. Existing October 1 uncommitted work preserved.
+- 2026-10-07: No resource-starvation evidence: normal renderer priority, all eight cores, RTX 2070 D3D11 acceleration enabled, ~14 GiB free RAM. Scripted scroll p95 ~7.1ms; user says scrolling fine, actual complaint hover and channel switches.
+- 2026-10-07: Before stop, focused ABBA navigation comparison (four switches/mode) measured mean readiness 217ms baseline vs 203ms with fastUI/prefetch/retain/hooks off together. Blocking remains; does not establish mod as primary cause. Synthetic mouseover does not reproduce physical CSS :hover; one earlier active-use hover window had 1085ms frame gap, cause unproven.
+- 2026-10-07: Native `DiscordNative.tracing.capturePerformanceTrace({durationMs})` exists, clamps 1-60s and returns traceBytes. Existing 30s trace: renderer `Document::recalcStyle` 3332ms inclusive, max 275ms; nested events overlap and must not be summed. Style/layout work is concrete optimization target; blanket fastUI `*` rule attribution unproven. Sanitized results: logs/performance-audit-20261007.json. All temporary probes removed from source; running one-shot completed/restored settings. No restart after operator stop.
+
+## 2026-10-20 � update freeze
+Updated Stable to 1.0.9264; reinstalled mod; fresh health all ok. Modern updater ignores legacy SKIP flags. USE_PINNED_UPDATE_MANIFEST=true with %APPDATA%\discord\pinned_update.json pins official x64 manifest; ACL freeze retained. settings.json was read-only: clear before edits, restore after. Backup: settings.before-update-freeze.json. To update: quit, clear read-only, disable pin, unfreeze, update, repatch, refresh pin, refreeze.

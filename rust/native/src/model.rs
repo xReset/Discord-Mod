@@ -610,6 +610,8 @@ pub enum VoiceCmd {
 }
 
 pub enum Cmd {
+    /// Mute these guilds on the account (auto-mute every server).
+    MuteGuilds(Vec<String>),
     Load(String),
     LoadBefore(String, String),
     LoadPins(String),

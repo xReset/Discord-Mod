@@ -126,6 +126,10 @@ struct App {
     applied_scale: f32,
     scroll_to_bottom: bool,
     focus_input: bool,
+    paste_was_down: bool,
+    gif_prefetched: bool,
+    gif_fetch_sent: bool,
+    muted_guild_count: usize,
     initial_sync_done: bool,
 }
 
@@ -589,48 +593,9 @@ impl App {
     fn pick_upload_files(&mut self) {
         if let Some(paths) = rfd::FileDialog::new().pick_files() {
             for path in paths {
-                let Ok(bytes) = std::fs::read(&path) else {
-                    continue;
-                };
-                let filename = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("file")
-                    .to_string();
-                let ext = path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let mime = match ext.as_str() {
-                    "png" => "image/png",
-                    "jpg" | "jpeg" => "image/jpeg",
-                    "gif" => "image/gif",
-                    "webp" => "image/webp",
-                    "mp4" => "video/mp4",
-                    "webm" => "video/webm",
-                    "txt" | "log" | "md" => "text/plain",
-                    "json" => "application/json",
-                    _ => "application/octet-stream",
+                if let Some(up) = upload_from_path(&path) {
+                    self.uploads.push(up);
                 }
-                .to_string();
-                let preview = if mime.starts_with("image/") {
-                    image::load_from_memory(&bytes).ok().map(|img| {
-                        let thumb = img.thumbnail(96, 96).to_rgba8();
-                        egui::ColorImage::from_rgba_unmultiplied(
-                            [thumb.width() as usize, thumb.height() as usize],
-                            &thumb,
-                        )
-                    })
-                } else {
-                    None
-                };
-                self.uploads.push(PendingUpload {
-                    filename,
-                    bytes,
-                    mime,
-                    preview,
-                });
             }
         }
     }
@@ -641,6 +606,26 @@ impl eframe::App for App {
         let st_arc = self.st.clone();
         let mut st_guard = st_arc.lock().unwrap();
         let st = &mut *st_guard;
+
+        // Auto-mute every server (re-runs when new guilds appear).
+        if st.connected && st.guilds.len() > self.muted_guild_count {
+            self.muted_guild_count = st.guilds.len();
+            let ids = st.guilds.iter().map(|g| g.id.clone()).collect();
+            let _ = self.cmds.send(Cmd::MuteGuilds(ids));
+        }
+
+        // Favorited GIFs: fetch the list at startup and warm the first previews.
+        if !self.gif_prefetched {
+            if st.frecency_loaded {
+                for gif in st.favorite_gifs.iter().take(40) {
+                    let _ = self.cmds.send(Cmd::Image(gif_preview_image_url(&gif.url, &gif.src)));
+                }
+                self.gif_prefetched = true;
+            } else if !self.gif_fetch_sent {
+                self.gif_fetch_sent = true;
+                let _ = self.cmds.send(Cmd::FetchFrecency);
+            }
+        }
 
         // Re-apply theme if UI scale changed.
         if (st.settings.ui_scale - self.applied_scale).abs() > 0.01 {
@@ -2100,11 +2085,17 @@ impl eframe::App for App {
                                     let (enter_send, paste_pressed, up_pressed) = ui.input(|i| {
                                         let enter =
                                             i.key_pressed(egui::Key::Enter) && !i.modifiers.shift;
-                                        let paste =
-                                            i.modifiers.command && i.key_pressed(egui::Key::V);
+                                        let paste = i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
+                                            || i.modifiers.command && i.key_pressed(egui::Key::V);
                                         let up = i.key_pressed(egui::Key::ArrowUp);
                                         (enter, paste, up)
                                     });
+                                    // egui-winit swallows Ctrl+V and emits nothing for image-only
+                                    // clipboards, so also watch the OS key state.
+                                    let paste_down = os_ctrl_v_down();
+                                    let paste_pressed =
+                                        paste_pressed || (paste_down && !self.paste_was_down);
+                                    self.paste_was_down = paste_down;
 
                                     let hint = if self.editing.is_some() {
                                         "Edit message…".to_string()
@@ -2128,7 +2119,16 @@ impl eframe::App for App {
                                     }
 
                                     if edit_resp.has_focus() && paste_pressed {
-                                        if let Some(img_up) = rest::read_clipboard_image() {
+                                        let files = rest::read_clipboard_files();
+                                        if !files.is_empty() {
+                                            let n = files.len();
+                                            for path in files {
+                                                if let Some(up) = upload_from_path(&path) {
+                                                    self.uploads.push(up);
+                                                }
+                                            }
+                                            st.set_toast(format!("Attached {n} file(s)"));
+                                        } else if let Some(img_up) = rest::read_clipboard_image() {
                                             self.uploads.push(img_up);
                                             st.set_toast("Attached clipboard image");
                                         }
@@ -2272,14 +2272,13 @@ impl eframe::App for App {
                 let compact = st.settings.compact_mode;
                 let me_id = st.me.as_ref().map(|m| m.id.clone());
 
-                let mut scroll = egui::ScrollArea::vertical()
+                let scroll = egui::ScrollArea::vertical()
                     .id_salt(("messages_scroll", &ch_id))
                     .stick_to_bottom(true)
                     .auto_shrink(false);
-                if self.scroll_to_bottom {
-                    scroll = scroll.vertical_scroll_offset(f32::MAX);
-                    self.scroll_to_bottom = false;
-                }
+                // Jump to the end by scrolling to the last laid-out row, not via an f32::MAX
+                // offset (that reset the view to the top when the input box resized on Enter).
+                let jump_to_end = std::mem::take(&mut self.scroll_to_bottom);
 
                 scroll.show(ui, |ui| {
                     egui::Frame::new()
@@ -2808,6 +2807,9 @@ impl eframe::App for App {
                                 });
                             }
                         });
+                    if jump_to_end {
+                        ui.scroll_to_cursor(Some(egui::Align::Max));
+                    }
                 });
             });
 
@@ -4085,6 +4087,70 @@ const STANDARD_EMOJIS: &[&str] = &[
 
 /// Map video-only Tenor preview URLs (`...AAAPo/...mp4`) to a static/animated GIF URL that
 /// the Rust `image` decoder can render cleanly in the GIF picker.
+fn upload_from_path(path: &std::path::Path) -> Option<PendingUpload> {
+                let bytes = std::fs::read(path).ok()?;
+                let filename = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let mime = match ext.as_str() {
+                    "png" => "image/png",
+                    "jpg" | "jpeg" => "image/jpeg",
+                    "gif" => "image/gif",
+                    "webp" => "image/webp",
+                    "mp4" => "video/mp4",
+                    "webm" => "video/webm",
+                    "txt" | "log" | "md" => "text/plain",
+                    "json" => "application/json",
+                    _ => "application/octet-stream",
+                }
+                .to_string();
+                let preview = if mime.starts_with("image/") {
+                    image::load_from_memory(&bytes).ok().map(|img| {
+                        let thumb = img.thumbnail(96, 96).to_rgba8();
+                        egui::ColorImage::from_rgba_unmultiplied(
+                            [thumb.width() as usize, thumb.height() as usize],
+                            &thumb,
+                        )
+                    })
+                } else {
+                    None
+                };
+                Some(PendingUpload {
+                    filename,
+                    bytes,
+                    mime,
+                    preview,
+                })
+}
+
+#[cfg(windows)]
+fn os_ctrl_v_down() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+        fn GetForegroundWindow() -> isize;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+    }
+    // SAFETY: plain Win32 queries with a valid out-pointer.
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+        pid == std::process::id() && GetAsyncKeyState(0x11) < 0 && GetAsyncKeyState(0x56) < 0
+    }
+}
+
+#[cfg(not(windows))]
+fn os_ctrl_v_down() -> bool {
+    false
+}
+
 fn gif_preview_image_url(url: &str, src: &str) -> String {
     let candidate = if !src.is_empty() { src } else { url };
     let lower = candidate.to_ascii_lowercase();
@@ -4618,6 +4684,10 @@ fn main() -> eframe::Result {
                 applied_scale: initial_scale,
                 scroll_to_bottom: false,
                 focus_input: false,
+                paste_was_down: false,
+                gif_prefetched: false,
+                gif_fetch_sent: false,
+                muted_guild_count: 0,
                 initial_sync_done: false,
             }))
         }),

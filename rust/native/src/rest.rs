@@ -176,12 +176,55 @@ fn image_fallback_urls(url: &str) -> Vec<String> {
     out
 }
 
+/// Persistent image cache at `%LOCALAPPDATA%\dcmod-native\img`, so GIFs and avatars load instantly next time.
+fn disk_cache_path(url: &str) -> Option<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut h);
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(std::path::PathBuf::from(base).join("dcmod-native").join("img").join(format!("{:016x}", h.finish())))
+}
+
+async fn decode_off_thread(bytes: Vec<u8>) -> (Vec<u8>, Result<egui::ColorImage, String>) {
+    tokio::task::spawn_blocking(move || {
+        let r = decode_image(&bytes, true);
+        (bytes, r)
+    })
+    .await
+    .unwrap_or_else(|e| (Vec::new(), Err(e.to_string())))
+}
+
 async fn download_and_decode_image(http: &Client, url: &str) -> Result<egui::ColorImage, String> {
+    let cache = disk_cache_path(url);
+    if let Some(path) = &cache {
+        if let Ok(bytes) = tokio::fs::read(path).await {
+            if let (_, Ok(img)) = decode_off_thread(bytes).await {
+                return Ok(img);
+            }
+        }
+    }
     let mut last_err = String::new();
     for candidate in image_fallback_urls(url) {
-        match download(http, &candidate).await.and_then(|b| decode_image(&b, true)) {
-            Ok(img) => return Ok(img),
-            Err(e) => last_err = e,
+        let bytes = match download(http, &candidate).await {
+            Ok(b) => b,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        match decode_off_thread(bytes).await {
+            (bytes, Ok(img)) => {
+                if let Some(path) = &cache {
+                    if bytes.len() <= 8 << 20 {
+                        if let Some(dir) = path.parent() {
+                            let _ = tokio::fs::create_dir_all(dir).await;
+                        }
+                        let _ = tokio::fs::write(path, &bytes).await;
+                    }
+                }
+                return Ok(img);
+            }
+            (_, Err(e)) => last_err = e,
         }
     }
     Err(last_err)
@@ -454,6 +497,20 @@ pub async fn run_rest(
                     .error_for_status()
                     .map_err(|e| e.to_string())?;
                 }
+                Cmd::MuteGuilds(ids) => {
+                    let guilds: serde_json::Map<String, Value> = ids
+                        .iter()
+                        .map(|id| (id.clone(), serde_json::json!({"muted": true, "mute_config": null})))
+                        .collect();
+                    request(&http, &token, Method::PATCH, "/users/@me/guilds/settings")
+                        .json(&serde_json::json!({ "guilds": guilds }))
+                        .send()
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .error_for_status()
+                        .map_err(|e| e.to_string())?;
+                    logger::info("guilds", format!("auto-muted {} servers", ids.len()));
+                }
                 Cmd::FetchFrecency => {
                     let body: Value = request(&http, &token, Method::GET, "/users/@me/settings-proto/2")
                         .send()
@@ -626,6 +683,14 @@ pub fn copy_rgba_image(width: usize, height: usize, rgba: &[u8]) -> Result<(), S
             })
         })
         .map_err(|e| e.to_string())
+}
+
+/// Files copied in Explorer (CF_HDROP), for Ctrl+V file upload.
+pub fn read_clipboard_files() -> Vec<std::path::PathBuf> {
+    arboard::Clipboard::new()
+        .ok()
+        .and_then(|mut c| c.get().file_list().ok())
+        .unwrap_or_default()
 }
 
 /// Read an image currently on the system clipboard (for Ctrl+V image upload) as PNG bytes + preview.
