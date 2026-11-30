@@ -954,7 +954,6 @@ impl eframe::App for App {
                                         .unwrap_or(theme::BG_SIDEBAR);
                                     let folder_mentions: u32 =
                                         folder_guilds.iter().map(|g| g.mention_count).sum();
-                                    let folder_unread = folder_guilds.iter().any(|g| g.unread);
                                     let folder_voice = folder_guilds
                                         .iter()
                                         .any(|g| voice_guild == Some(g.id.as_str()));
@@ -984,9 +983,6 @@ impl eframe::App for App {
                                             egui::FontId::proportional(12.5),
                                             theme::TEXT_PRIMARY,
                                         );
-                                        if folder_unread {
-                                            paint_rail_pill(ui.painter(), rect, 8.0);
-                                        }
                                         if folder_mentions > 0 {
                                             paint_corner_badge(
                                                 ui.painter(),
@@ -4218,8 +4214,6 @@ fn draw_guild_rail_icon(
     let rect = resp.rect;
     if selected {
         paint_rail_pill(ui.painter(), rect, 32.0);
-    } else if g.unread {
-        paint_rail_pill(ui.painter(), rect, 8.0);
     }
     if g.mention_count > 0 {
         paint_corner_badge(ui.painter(), rect, g.mention_count);
