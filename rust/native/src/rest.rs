@@ -162,7 +162,21 @@ async fn download(http: &Client, url: &str) -> Result<Vec<u8>, String> {
 }
 
 fn image_fallback_urls(url: &str) -> Vec<String> {
-    let mut out = vec![url.to_string()];
+    let mut out = Vec::new();
+    // Discord's external-media proxy rejects stale signed links (HTTP 401); go to the origin first.
+    if let Some(rest) = url
+        .strip_prefix("https://images-ext-")
+        .and_then(|r| r.split_once("/external/"))
+        .and_then(|(_, r)| r.split_once('/'))
+        .map(|(_, r)| r)
+    {
+        if let Some((scheme, tail)) = rest.split_once('/') {
+            if scheme == "https" || scheme == "http" {
+                out.push(format!("{scheme}://{tail}"));
+            }
+        }
+    }
+    out.push(url.to_string());
     if url.contains("cdn.discordapp.com/") {
         if url.contains(".png") {
             out.push(url.replacen(".png", ".webp", 1));
