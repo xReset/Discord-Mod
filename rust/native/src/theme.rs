@@ -13,19 +13,25 @@ pub const BG_EMBED: Color32 = Color32::from_rgb(43, 45, 49);
 pub const BG_CODE: Color32 = Color32::from_rgb(30, 31, 34);
 
 pub const BLURPLE: Color32 = Color32::from_rgb(88, 101, 242);
-pub const BLURPLE_SOFT: Color32 = Color32::from_rgba_premultiplied(88, 101, 242, 48);
+pub const BLURPLE_SOFT: Color32 = Color32::from_rgba_premultiplied(17, 19, 46, 48);
 pub const LINK_BLUE: Color32 = Color32::from_rgb(0, 168, 252);
 pub const SNIPE_RED: Color32 = Color32::from_rgb(242, 63, 66);
-pub const SNIPE_RED_BG: Color32 = Color32::from_rgba_premultiplied(242, 63, 66, 26);
+pub const SNIPE_RED_BG: Color32 = Color32::from_rgba_premultiplied(25, 6, 7, 26);
 pub const GHOST_ORANGE: Color32 = Color32::from_rgb(240, 178, 50);
-pub const GHOST_ORANGE_BG: Color32 = Color32::from_rgba_premultiplied(240, 178, 50, 32);
-pub const MENTION_BG: Color32 = Color32::from_rgba_premultiplied(240, 178, 50, 26);
+pub const GHOST_ORANGE_BG: Color32 = Color32::from_rgba_premultiplied(30, 22, 6, 32);
+pub const MENTION_BG: Color32 = Color32::from_rgba_premultiplied(24, 18, 5, 26);
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(242, 243, 245);
 pub const TEXT_NORMAL: Color32 = Color32::from_rgb(219, 222, 225);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(148, 155, 164);
 pub const TEXT_FAINT: Color32 = Color32::from_rgb(114, 118, 125);
 
+/// Discord mention pill: #c9cdfb on blurple at 30%.
+pub const MENTION_TEXT: Color32 = Color32::from_rgb(201, 205, 251);
+pub const MENTION_PILL_BG: Color32 = Color32::from_rgb(60, 66, 112);
+/// Chromium's dark-theme selection blue, as seen in Discord.
+pub const TEXT_SELECTION: Color32 = Color32::from_rgb(38, 79, 120);
+pub const BOOST_PINK: Color32 = Color32::from_rgb(255, 115, 250);
 pub const ONLINE: Color32 = Color32::from_rgb(35, 165, 89);
 pub const IDLE: Color32 = Color32::from_rgb(240, 178, 50);
 pub const DND: Color32 = Color32::from_rgb(242, 63, 66);
@@ -33,9 +39,52 @@ pub const OFFLINE: Color32 = Color32::from_rgb(128, 132, 142);
 
 /// Apply the Discord dark theme visuals and scale to the egui context.
 /// Adds the Phosphor (fill) icon font used for Discord-style icons.
+/// Discord-style text selection (blue highlight, white text) for chat and the composer.
+/// Scoped to a Ui so selected buttons elsewhere keep the grey selection fill.
+pub fn text_selection_visuals(ui: &mut egui::Ui) {
+    let v = ui.visuals_mut();
+    v.selection.bg_fill = TEXT_SELECTION;
+    v.selection.stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
+}
+
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Fill);
+    // Windows fallbacks so fancy-Unicode names (math letters, symbols, CJK, Indic, syllabics,
+    // historic scripts) render instead of boxes. (file, collection index)
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+    let fallbacks = [
+        ("segoeui.ttf", 0),
+        ("seguisym.ttf", 0),
+        ("cambria.ttc", 1), // Cambria Math: 𝓜𝓪𝓽𝓱 alphanumerics
+        ("seguihis.ttf", 0),
+        ("gadugi.ttf", 0),
+        ("ebrima.ttf", 0),
+        ("Nirmala.ttc", 0),
+        ("LeelawUI.ttf", 0),
+        ("mmrtext.ttf", 0),
+        ("malgun.ttf", 0),
+        ("YuGothR.ttc", 0),
+        ("msyh.ttc", 0),
+    ];
+    for (file, index) in fallbacks {
+        let path = std::path::Path::new(&windir).join("Fonts").join(file);
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let mut data = egui::FontData::from_owned(bytes);
+        data.index = index;
+        fonts
+            .font_data
+            .insert(file.to_owned(), std::sync::Arc::new(data));
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .push(file.to_owned());
+        }
+    }
     ctx.set_fonts(fonts);
 }
 
@@ -76,6 +125,9 @@ pub fn apply_discord_theme(ctx: &egui::Context, scale: f32) {
     visuals.widgets.active.bg_stroke.color = BLURPLE;
     visuals.widgets.open = visuals.widgets.active;
     ctx.set_visuals(visuals);
+    // Presses up to 10 px off a widget still hit it (egui snaps to the nearest one), so a
+    // slightly-off drag on a message still starts a text selection.
+    ctx.all_styles_mut(|style| style.interaction.interact_radius = 10.0);
     ctx.set_pixels_per_point(if scale.is_finite() {
         scale.clamp(0.8, 2.0)
     } else {

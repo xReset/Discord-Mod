@@ -27,3 +27,11 @@ egui-phosphor = { version = "0.10", default-features = false, features = ["fill"
 
 [build-dependencies]
 winresource = "0.1.34"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_WindowsAndMessaging",
+] }

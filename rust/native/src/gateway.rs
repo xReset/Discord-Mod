@@ -29,7 +29,24 @@ fn user(v: &Value) -> UserInfo {
         global_name: optional(v, "global_name"),
         avatar_hash: optional(v, "avatar"),
         bot: v["bot"].as_bool().unwrap_or(false),
+        decoration: optional(&v["avatar_decoration_data"], "asset"),
+        server_tag: server_tag(v),
     }
+}
+
+fn server_tag(v: &Value) -> Option<(String, Option<String>)> {
+    let pg = v
+        .get("primary_guild")
+        .or(v.get("clan"))
+        .filter(|p| p.is_object())?;
+    if pg["identity_enabled"].as_bool() == Some(false) {
+        return None;
+    }
+    let tag = optional(pg, "tag")?;
+    let badge = optional(pg, "badge")
+        .zip(optional(pg, "identity_guild_id"))
+        .map(|(b, g)| format!("https://cdn.discordapp.com/guild-tag-badges/{g}/{b}.png?size=32"));
+    Some((tag, badge))
 }
 
 fn cache_user(st: &mut State, v: &Value) {
@@ -50,6 +67,12 @@ fn cache_user(st: &mut State, v: &Value) {
         if let Some(bot) = v["bot"].as_bool() {
             old.bot = bot;
         }
+        if v.get("avatar_decoration_data").is_some() {
+            old.decoration = optional(&v["avatar_decoration_data"], "asset");
+        }
+        if v.get("primary_guild").is_some() || v.get("clan").is_some() {
+            old.server_tag = server_tag(v);
+        }
     } else {
         st.users.insert(id, user(v));
     }
@@ -65,7 +88,72 @@ fn member(v: &Value) -> MemberInfo {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect(),
+        premium_since: optional(v, "premium_since"),
+        joined_at: optional(v, "joined_at"),
     }
+}
+
+/// Store a GET /users/{id}/profile response: badges, bio, banner, boost/Nitro dates, and the member.
+pub fn apply_profile(st: &mut State, uid: &str, gid: Option<&str>, v: &Value) {
+    cache_user(st, &v["user"]);
+    let gp = &v["guild_member_profile"];
+    let up = &v["user_profile"];
+    let pick = |k: &str| {
+        optional(gp, k)
+            .filter(|s| !s.is_empty())
+            .or_else(|| optional(up, k))
+    };
+    let banner = match (gid, optional(gp, "banner")) {
+        (Some(g), Some(b)) => Some(format!(
+            "https://cdn.discordapp.com/guilds/{g}/users/{uid}/banners/{b}.png?size=600"
+        )),
+        _ => optional(up, "banner")
+            .or_else(|| optional(&v["user"], "banner"))
+            .map(|b| format!("https://cdn.discordapp.com/banners/{uid}/{b}.png?size=600")),
+    };
+    let info = ProfileInfo {
+        bio: pick("bio").unwrap_or_default(),
+        pronouns: pick("pronouns").unwrap_or_default(),
+        banner_url: banner,
+        accent_color: up["accent_color"]
+            .as_u64()
+            .or(v["user"]["accent_color"].as_u64())
+            .map(|c| c as u32),
+        badges: array(&v["badges"])
+            .iter()
+            .filter_map(|b| {
+                Some((
+                    text(b, "description"),
+                    format!(
+                        "https://cdn.discordapp.com/badge-icons/{}.png",
+                        b["icon"].as_str()?
+                    ),
+                ))
+            })
+            .collect(),
+        premium_since: optional(v, "premium_since"),
+        premium_guild_since: optional(v, "premium_guild_since"),
+        created_at: None,
+        loading: false,
+    };
+    st.profiles.insert(uid.to_owned(), info);
+    if let (Some(g), true) = (gid, v["guild_member"].is_object()) {
+        let mut m = member(&v["guild_member"]);
+        if m.user_id.is_empty() {
+            m.user_id = uid.to_owned();
+        }
+        if let Some(guild) = st.guilds.iter_mut().find(|x| x.id == g) {
+            guild.members.insert(uid.to_owned(), m);
+        }
+    }
+}
+
+fn role_color(r: &Value) -> u32 {
+    r["colors"]["primary_color"]
+        .as_u64()
+        .filter(|c| *c != 0)
+        .or(r["color"].as_u64())
+        .unwrap_or(0) as u32
 }
 
 fn reaction(v: &Value) -> Reaction {
@@ -349,6 +437,7 @@ pub fn channel(v: &Value, guild_id: Option<&str>, st: &mut State) -> Option<Chan
         unread: false,
         mention_count: 0,
         nsfw: v["nsfw"].as_bool().unwrap_or(false),
+        rate_limit_per_user: v["rate_limit_per_user"].as_u64().unwrap_or(0) as u32,
         parent_id: optional(v, "parent_id"),
         message_count: v["message_count"].as_u64().unwrap_or(0) as u32,
         archived: v["thread_metadata"]["archived"].as_bool().unwrap_or(false),
@@ -407,7 +496,7 @@ fn build_guild(v: &Value, st: &mut State) -> Guild {
         let role = RoleInfo {
             id: text(r, "id"),
             name: text(r, "name"),
-            color: r["color"].as_u64().unwrap_or(0) as u32,
+            color: role_color(r),
             position: r["position"].as_i64().unwrap_or(0),
             hoist: r["hoist"].as_bool().unwrap_or(false),
             icon: optional(r, "icon"),
@@ -489,6 +578,8 @@ fn apply_voice_state(
 
     let self_mute = v["self_mute"].as_bool().unwrap_or(false);
     let self_deaf = v["self_deaf"].as_bool().unwrap_or(false);
+    let self_stream = v["self_stream"].as_bool().unwrap_or(false);
+    let self_video = v["self_video"].as_bool().unwrap_or(false);
     let mute = v["mute"].as_bool().unwrap_or(false);
     let deaf = v["deaf"].as_bool().unwrap_or(false);
     let suppress = v["suppress"].as_bool().unwrap_or(false);
@@ -502,6 +593,8 @@ fn apply_voice_state(
             session_id: session_id.clone(),
             self_mute,
             self_deaf,
+            self_stream,
+            self_video,
             mute,
             deaf,
             suppress,
@@ -529,6 +622,11 @@ fn apply_voice_state(
                 st.voice.dave_active = false;
                 st.voice.dave_privacy_code = None;
                 st.voice.ping_ms = None;
+                if st.screenshare.active_stream_key.is_some()
+                    || !matches!(st.screenshare.status, ScreenShareStatus::Idle)
+                {
+                    st.screenshare.pending_stop = true;
+                }
             }
             Some(ch_id) => {
                 let channel_changed =
@@ -685,6 +783,12 @@ fn member_list_update(st: &mut State, d: &Value) {
             }
         }
         list.retain(|i| !matches!(i, ListItem::Member(id) if id.is_empty()));
+        if g.member_list.is_empty() && !list.is_empty() {
+            crate::logger::info(
+                "members",
+                format!("member list for {}: {} rows", g.name, list.len()),
+            );
+        }
         g.member_list = list;
         if let Some(n) = d["online_count"].as_u64() {
             g.online_count = n as u32;
@@ -955,6 +1059,9 @@ pub fn handle_dispatch(st: &mut State, event: &str, d: &Value) {
                 if let Some(nsfw) = d["nsfw"].as_bool() {
                     c.nsfw = nsfw;
                 }
+                if let Some(r) = d["rate_limit_per_user"].as_u64() {
+                    c.rate_limit_per_user = r as u32;
+                }
                 if d.get("parent_id").is_some() {
                     c.parent_id = optional(d, "parent_id");
                 }
@@ -1137,7 +1244,7 @@ pub fn handle_dispatch(st: &mut State, event: &str, d: &Value) {
                 let role = RoleInfo {
                     id: text(r, "id"),
                     name: text(r, "name"),
-                    color: r["color"].as_u64().unwrap_or(0) as u32,
+                    color: role_color(r),
                     position: r["position"].as_i64().unwrap_or(0),
                     hoist: r["hoist"].as_bool().unwrap_or(false),
                     icon: optional(r, "icon"),
@@ -1160,7 +1267,7 @@ pub fn handle_dispatch(st: &mut State, event: &str, d: &Value) {
                     m.user_id = text(&v["user"], "id");
                 }
                 if let Some(g) = st.guilds.iter_mut().find(|g| g.id == gid) {
-                    g.members.entry(m.user_id.clone()).or_insert(m);
+                    g.members.insert(m.user_id.clone(), m);
                 }
             }
         }
@@ -1197,6 +1304,86 @@ pub fn handle_dispatch(st: &mut State, event: &str, d: &Value) {
                         st.voice.pending_connect = Some(info);
                     }
                 }
+            }
+        }
+        "STREAM_CREATE" => {
+            let stream_key = text(d, "stream_key");
+            let rtc_server_id = text(d, "rtc_server_id");
+            let viewer_ids: Vec<String> = array(&d["viewer_ids"])
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let me_id = st.me.as_ref().map(|u| u.id.clone()).unwrap_or_default();
+            let is_own = !me_id.is_empty() && stream_key.ends_with(&format!(":{me_id}"));
+            if is_own {
+                st.screenshare.pending_stream_key = Some(stream_key.clone());
+                st.screenshare.pending_rtc_server_id = Some(rtc_server_id);
+                st.screenshare.active_stream_key = Some(stream_key);
+                st.screenshare.viewer_ids = viewer_ids;
+                if let Some(info) = st.screenshare.try_build_broadcast_connect(&st.voice, &me_id) {
+                    st.screenshare.pending_connect = Some(info);
+                }
+            } else if st.screenshare.watching_stream_key.as_deref() == Some(stream_key.as_str()) {
+                st.screenshare.pending_watch_rtc_server_id = Some(rtc_server_id);
+                if !me_id.is_empty() {
+                    if let Some(info) = st.screenshare.try_build_watch_connect(&st.voice, &me_id) {
+                        st.screenshare.pending_watch_connect = Some(info);
+                    }
+                }
+            }
+        }
+        "STREAM_SERVER_UPDATE" => {
+            let stream_key = text(d, "stream_key");
+            let token = text(d, "token");
+            let endpoint = text(d, "endpoint");
+            if !stream_key.is_empty() && !token.is_empty() && !endpoint.is_empty() {
+                let me_id = st.me.as_ref().map(|u| u.id.clone()).unwrap_or_default();
+                let is_own = !me_id.is_empty() && stream_key.ends_with(&format!(":{me_id}"));
+                if is_own {
+                    st.screenshare.pending_stream_server = Some((stream_key, endpoint, token));
+                    if let Some(info) = st.screenshare.try_build_broadcast_connect(&st.voice, &me_id) {
+                        st.screenshare.pending_connect = Some(info);
+                    }
+                } else if st.screenshare.watching_stream_key.as_deref() == Some(stream_key.as_str()) {
+                    st.screenshare.pending_watch_server = Some((stream_key, endpoint, token));
+                    if !me_id.is_empty() {
+                        if let Some(info) = st.screenshare.try_build_watch_connect(&st.voice, &me_id) {
+                            st.screenshare.pending_watch_connect = Some(info);
+                        }
+                    }
+                }
+            }
+        }
+        "STREAM_UPDATE" => {
+            let stream_key = text(d, "stream_key");
+            if st.screenshare.active_stream_key.as_deref() == Some(stream_key.as_str()) {
+                st.screenshare.viewer_ids = array(&d["viewer_ids"])
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                if let Some(paused) = d["paused"].as_bool() {
+                    st.screenshare.paused = paused;
+                }
+            }
+        }
+        "STREAM_DELETE" => {
+            let stream_key = text(d, "stream_key");
+            if st.screenshare.active_stream_key.as_deref() == Some(stream_key.as_str())
+                || st.screenshare.pending_stream_key.as_deref() == Some(stream_key.as_str())
+            {
+                st.screenshare.pending_stream_key = None;
+                st.screenshare.pending_rtc_server_id = None;
+                st.screenshare.pending_stream_server = None;
+                st.screenshare.pending_connect = None;
+                st.screenshare.pending_stop = true;
+            }
+            if st.screenshare.watching_stream_key.as_deref() == Some(stream_key.as_str()) {
+                st.screenshare.watching_stream_key = None;
+                st.screenshare.watching_streamer_id = None;
+                st.screenshare.watching_status = ScreenShareStatus::Idle;
+                st.screenshare.watching_frame = None;
             }
         }
         _ => {}
@@ -1252,13 +1439,14 @@ pub async fn run_gateway(
     ctx: egui::Context,
     mut gw_cmds: mpsc::UnboundedReceiver<GwCmd>,
     voice_tx: mpsc::UnboundedSender<VoiceCmd>,
+    screen_tx: mpsc::UnboundedSender<ScreenShareCmd>,
 ) {
     let mut session = Session::default();
     let mut backoff = 2u64;
     let mut typing_tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         {
-            let mut state = st.lock().unwrap();
+            let mut state = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             state.connected = false;
             state.status = "Connecting…".into();
         }
@@ -1302,9 +1490,63 @@ pub async fn run_gateway(
                                 }
                             }
                             GwCmd::SubscribeGuild { guild_id, channel_id } => {
+                                // Op 37 (bulk guild subscriptions) replaced op 14 for the member list.
                                 let mut channels = serde_json::Map::new();
                                 channels.insert(channel_id, json!([[0, 99], [100, 199]]));
-                                let payload = json!({"op":14,"d":{"guild_id":guild_id,"typing":true,"threads":true,"activities":true,"members":[],"channels":channels,"thread_member_lists":[]}});
+                                let mut subs = serde_json::Map::new();
+                                subs.insert(guild_id, json!({"typing":true,"threads":true,"activities":true,"member_updates":false,"channels":channels}));
+                                let payload = json!({"op":37,"d":{"subscriptions":subs}});
+                                if ws.send(Message::Text(payload.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            GwCmd::RequestMembers { guild_id, user_ids } => {
+                                let payload = json!({"op":8,"d":{"guild_id":[guild_id],"user_ids":user_ids,"presences":true}});
+                                if ws.send(Message::Text(payload.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            GwCmd::StreamCreate { guild_id, channel_id } => {
+                                let stream_type = if guild_id.is_some() { "guild" } else { "call" };
+                                let payload = json!({
+                                    "op": 18,
+                                    "d": {
+                                        "type": stream_type,
+                                        "guild_id": guild_id,
+                                        "channel_id": channel_id,
+                                        "preferred_region": Value::Null,
+                                    }
+                                });
+                                if ws.send(Message::Text(payload.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            GwCmd::StreamDelete { stream_key } => {
+                                let payload = json!({
+                                    "op": 19,
+                                    "d": { "stream_key": stream_key }
+                                });
+                                if ws.send(Message::Text(payload.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            GwCmd::StreamWatch { stream_key } => {
+                                let payload = json!({
+                                    "op": 20,
+                                    "d": { "stream_key": stream_key }
+                                });
+                                if ws.send(Message::Text(payload.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            GwCmd::StreamSetPaused { stream_key, paused } => {
+                                let payload = json!({
+                                    "op": 22,
+                                    "d": {
+                                        "stream_key": stream_key,
+                                        "paused": paused,
+                                    }
+                                });
                                 if ws.send(Message::Text(payload.to_string().into())).await.is_err() {
                                     break;
                                 }
@@ -1312,7 +1554,7 @@ pub async fn run_gateway(
                         }
                     }
                     _ = typing_tick.tick() => {
-                        let mut state = st.lock().unwrap();
+                        let mut state = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         let now = Instant::now();
                         let mut changed = false;
                         state.typing.retain(|_, entries| {
@@ -1362,18 +1604,32 @@ pub async fn run_gateway(
                                 session.dispatch(&v);
                                 let event = text(&v, "t");
                                 if event == "READY" || event == "RESUMED" { backoff = 2; }
-                                let (connect_info, disconnect_now) = {
-                                    let mut guard = st.lock().unwrap();
+                                let (connect_info, disconnect_now, stream_connect, stream_stop, watch_connect) = {
+                                    let mut guard = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                                     handle_dispatch(&mut guard, &event, &v["d"]);
                                     let c = guard.voice.pending_connect.take();
                                     let d = std::mem::take(&mut guard.voice.pending_disconnect);
-                                    (c, d)
+                                    let sc = guard.screenshare.pending_connect.take().and_then(|info| {
+                                        guard.screenshare.active_config.clone().map(|cfg| (info, cfg))
+                                    });
+                                    let ss = std::mem::take(&mut guard.screenshare.pending_stop);
+                                    let wc = guard.screenshare.pending_watch_connect.take();
+                                    (c, d, sc, ss, wc)
                                 };
                                 if disconnect_now {
                                     let _ = voice_tx.send(VoiceCmd::Disconnect);
                                 }
                                 if let Some(info) = connect_info {
                                     let _ = voice_tx.send(VoiceCmd::Connect(info));
+                                }
+                                if stream_stop {
+                                    let _ = screen_tx.send(ScreenShareCmd::StopBroadcast);
+                                }
+                                if let Some((info, config)) = stream_connect {
+                                    let _ = screen_tx.send(ScreenShareCmd::StartBroadcast { info, config });
+                                }
+                                if let Some(info) = watch_connect {
+                                    let _ = screen_tx.send(ScreenShareCmd::StartWatch(info));
                                 }
                                 ctx.request_repaint();
                             }
@@ -1394,7 +1650,7 @@ pub async fn run_gateway(
             }
         }
         {
-            let mut state = st.lock().unwrap();
+            let mut state = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             state.connected = false;
             state.status = if fatal {
                 "Gateway authentication/configuration rejected".into()
@@ -1805,5 +2061,61 @@ mod tests {
         assert!(st.voice.pending_disconnect);
         assert!(st.voice.connected_channel_id.is_none());
         assert_eq!(st.voice.members["v"].len(), 1);
+    }
+
+    #[test]
+    fn gateway_screenshare_go_live_signaling() {
+        let mut st = ready();
+        st.voice.connected_guild_id = Some("g".into());
+        st.voice.connected_channel_id = Some("v".into());
+        st.voice.pending_session_id = Some("my_sess".into());
+
+        // Remote user starts streaming -> tracked via self_stream
+        handle_dispatch(
+            &mut st,
+            "VOICE_STATE_UPDATE",
+            &json!({"guild_id":"g","channel_id":"v","user_id":"u","session_id":"s1","self_stream":true}),
+        );
+        assert!(st.voice.members["v"][0].self_stream);
+
+        // Self starts Go Live: STREAM_CREATE + STREAM_SERVER_UPDATE
+        handle_dispatch(
+            &mut st,
+            "STREAM_CREATE",
+            &json!({"stream_key":"guild:g:v:me","rtc_server_id":"rtc99","viewer_ids":["u"]}),
+        );
+        assert!(st.screenshare.pending_connect.is_none());
+        handle_dispatch(
+            &mut st,
+            "STREAM_SERVER_UPDATE",
+            &json!({"stream_key":"guild:g:v:me","token":"stok","endpoint":"stream.discord.media:443"}),
+        );
+        let info = st
+            .screenshare
+            .pending_connect
+            .take()
+            .expect("stream connect info");
+        assert_eq!(info.stream_key, "guild:g:v:me");
+        assert_eq!(info.rtc_server_id, "rtc99");
+        assert_eq!(info.token, "stok");
+        assert_eq!(info.endpoint, "stream.discord.media:443");
+        assert_eq!(st.screenshare.viewer_ids, vec!["u"]);
+
+        // STREAM_UPDATE changes viewers and pause state
+        handle_dispatch(
+            &mut st,
+            "STREAM_UPDATE",
+            &json!({"stream_key":"guild:g:v:me","viewer_ids":["u","u2"],"paused":true}),
+        );
+        assert_eq!(st.screenshare.viewer_ids.len(), 2);
+        assert!(st.screenshare.paused);
+
+        // STREAM_DELETE stops stream
+        handle_dispatch(
+            &mut st,
+            "STREAM_DELETE",
+            &json!({"stream_key":"guild:g:v:me","reason":"user_requested"}),
+        );
+        assert!(st.screenshare.pending_stop);
     }
 }

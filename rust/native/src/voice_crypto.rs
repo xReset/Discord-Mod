@@ -11,6 +11,10 @@ use std::net::Ipv4Addr;
 pub const MODE_AES256_GCM: &str = "aead_aes256_gcm_rtpsize";
 pub const MODE_XCHACHA20: &str = "aead_xchacha20_poly1305_rtpsize";
 pub const OPUS_PAYLOAD_TYPE: u8 = 0x78; // 120
+pub const H264_PAYLOAD_TYPE: u8 = 101;
+pub const H264_RTX_PAYLOAD_TYPE: u8 = 102;
+pub const VP8_PAYLOAD_TYPE: u8 = 103;
+pub const VP8_RTX_PAYLOAD_TYPE: u8 = 104;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncryptionMode {
@@ -73,7 +77,30 @@ impl VoiceCipher {
         plaintext_payload: &[u8],
         nonce_counter: u32,
     ) -> Result<Vec<u8>, String> {
-        let header = build_rtp_header(seq, timestamp, ssrc);
+        self.encrypt_rtp_custom(
+            OPUS_PAYLOAD_TYPE,
+            false,
+            seq,
+            timestamp,
+            ssrc,
+            plaintext_payload,
+            nonce_counter,
+        )
+    }
+
+    /// Encrypt an outbound RTP packet with arbitrary payload type and marker bit (audio, H.264/VP8 video, RTX).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encrypt_rtp_custom(
+        &self,
+        payload_type: u8,
+        marker: bool,
+        seq: u16,
+        timestamp: u32,
+        ssrc: u32,
+        plaintext_payload: &[u8],
+        nonce_counter: u32,
+    ) -> Result<Vec<u8>, String> {
+        let header = build_rtp_header_custom(payload_type, marker, seq, timestamp, ssrc);
         let nonce_be = nonce_counter.to_be_bytes();
         let payload = Payload {
             msg: plaintext_payload,
@@ -113,9 +140,10 @@ impl VoiceCipher {
         if version != 2 {
             return Err("not RTP v2".into());
         }
+        let marker = (packet[1] & 0x80) != 0;
         let payload_type = packet[1] & 0x7F;
-        // Skip RTCP packets (payload types 72..=76 after 0x7F mask, i.e. 200..=204).
-        if (72..=76).contains(&payload_type) {
+        // Skip RTCP packets (payload types 200..=207, i.e. 72..=79 after 0x7F mask).
+        if (72..=79).contains(&payload_type) {
             return Err("rtcp".into());
         }
 
@@ -183,16 +211,58 @@ impl VoiceCipher {
         }
 
         Ok(DecryptedRtp {
+            payload_type,
+            marker,
             seq,
             timestamp,
             ssrc,
             payload: plaintext,
         })
     }
+
+    /// Decrypt an inbound RTCP packet encrypted with Discord's `_rtpsize` AEAD framing:
+    /// `[8B RTCP header (AAD)] [ciphertext + 16B tag] [4B BE nonce counter]`.
+    pub fn decrypt_rtcp(&self, packet: &[u8]) -> Result<Vec<u8>, String> {
+        if packet.len() < 8 + 16 + 4 {
+            return Err("rtcp too short".into());
+        }
+        let version = packet[0] >> 6;
+        let pt = packet[1];
+        if version != 2 || !(200..=207).contains(&pt) {
+            return Err("not rtcp".into());
+        }
+        let aad = &packet[..8];
+        let ciphertext = &packet[8..packet.len() - 4];
+        let nonce_suffix = &packet[packet.len() - 4..];
+        let enc_payload = Payload {
+            msg: ciphertext,
+            aad,
+        };
+        let body = match self {
+            Self::Aes256Gcm(c) => {
+                let mut nonce = [0u8; 12];
+                nonce[..4].copy_from_slice(nonce_suffix);
+                c.decrypt(AesNonce::from_slice(&nonce), enc_payload)
+                    .map_err(|_| "AES-256-GCM rtcp decrypt failed".to_string())?
+            }
+            Self::XChaCha20(c) => {
+                let mut nonce = [0u8; 24];
+                nonce[..4].copy_from_slice(nonce_suffix);
+                c.decrypt(XNonce::from_slice(&nonce), enc_payload)
+                    .map_err(|_| "XChaCha20-Poly1305 rtcp decrypt failed".to_string())?
+            }
+        };
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(aad);
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecryptedRtp {
+    pub payload_type: u8,
+    pub marker: bool,
     pub seq: u16,
     pub timestamp: u32,
     pub ssrc: u32,
@@ -200,10 +270,22 @@ pub struct DecryptedRtp {
 }
 
 /// Build a 12-byte standard RTP v2 Opus header (no CSRC, no extension).
+#[allow(dead_code)]
 pub fn build_rtp_header(seq: u16, timestamp: u32, ssrc: u32) -> [u8; 12] {
+    build_rtp_header_custom(OPUS_PAYLOAD_TYPE, false, seq, timestamp, ssrc)
+}
+
+/// Build a 12-byte standard RTP v2 header with custom payload type and marker bit.
+pub fn build_rtp_header_custom(
+    payload_type: u8,
+    marker: bool,
+    seq: u16,
+    timestamp: u32,
+    ssrc: u32,
+) -> [u8; 12] {
     let mut h = [0u8; 12];
     h[0] = 0x80; // V=2, P=0, X=0, CC=0
-    h[1] = OPUS_PAYLOAD_TYPE;
+    h[1] = (payload_type & 0x7F) | if marker { 0x80 } else { 0 };
     h[2..4].copy_from_slice(&seq.to_be_bytes());
     h[4..8].copy_from_slice(&timestamp.to_be_bytes());
     h[8..12].copy_from_slice(&ssrc.to_be_bytes());

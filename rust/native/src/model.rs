@@ -39,6 +39,10 @@ pub struct UserInfo {
     pub global_name: Option<String>,
     pub avatar_hash: Option<String>,
     pub bot: bool,
+    /// Avatar decoration asset (Nitro / shop).
+    pub decoration: Option<String>,
+    /// Server tag shown next to the name: (tag text, badge icon URL).
+    pub server_tag: Option<(String, Option<String>)>,
 }
 
 impl UserInfo {
@@ -86,6 +90,9 @@ pub struct MemberInfo {
     pub nick: Option<String>,
     pub guild_avatar_hash: Option<String>,
     pub role_ids: Vec<String>,
+    /// Boosting this server since (ISO timestamp).
+    pub premium_since: Option<String>,
+    pub joined_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +151,8 @@ pub struct Chan {
     pub unread: bool,
     pub mention_count: u32,
     pub nsfw: bool,
+    /// Slowmode delay in seconds (0 = off).
+    pub rate_limit_per_user: u32,
     /// Parent text/forum channel for threads; category id for normal channels.
     pub parent_id: Option<String>,
     /// Forum posts: message count and archived flag.
@@ -549,6 +558,8 @@ pub enum ImgState {
     /// Animated GIF/WebP: frames with per-frame delay in milliseconds.
     Animated(std::sync::Arc<Vec<(egui::ColorImage, u32)>>),
     Failed,
+    /// Decoded pixels were handed to the GPU and freed; the texture cache owns the image now.
+    Uploaded,
 }
 
 #[derive(Clone)]
@@ -581,6 +592,11 @@ pub struct Settings {
     pub voice_vad_threshold: f32,
     pub voice_user_volumes: HashMap<String, f32>,
     pub voice_user_muted: HashSet<String>,
+    pub screen_quality: ScreenQuality,
+    pub screen_fps: ScreenFps,
+    pub screen_preset: ScreenPreset,
+    pub screen_encoder: VideoEncoderPref,
+    pub screen_share_audio: bool,
 }
 
 impl Default for Settings {
@@ -605,7 +621,342 @@ impl Default for Settings {
             voice_vad_threshold: 0.015,
             voice_user_volumes: HashMap::new(),
             voice_user_muted: HashSet::new(),
+            screen_quality: ScreenQuality::P1080,
+            screen_fps: ScreenFps::Fps60,
+            screen_preset: ScreenPreset::SmoothVideo,
+            screen_encoder: VideoEncoderPref::Auto,
+            screen_share_audio: false,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ScreenQuality {
+    P480,
+    P720,
+    #[default]
+    P1080,
+    P1440,
+    Source,
+}
+
+impl ScreenQuality {
+    pub const ALL: [Self; 5] = [
+        Self::P480,
+        Self::P720,
+        Self::P1080,
+        Self::P1440,
+        Self::Source,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::P480 => "480p",
+            Self::P720 => "720p",
+            Self::P1080 => "1080p",
+            Self::P1440 => "1440p",
+            Self::Source => "Source",
+        }
+    }
+
+    /// Target `(width, height)` for this quality given the source capture dimensions.
+    /// Guarantees even dimensions (required by H.264 YUV420P) and never upscales above source.
+    pub fn resolve_dimensions(self, src_w: u32, src_h: u32) -> (u32, u32) {
+        let src_w = src_w.max(64) & !1;
+        let src_h = src_h.max(64) & !1;
+        let max_h = match self {
+            Self::P480 => 480,
+            Self::P720 => 720,
+            Self::P1080 => 1080,
+            Self::P1440 => 1440,
+            Self::Source => return (src_w, src_h),
+        };
+        if src_h <= max_h {
+            return (src_w, src_h);
+        }
+        let scaled_w = ((src_w as f64) * (max_h as f64) / (src_h as f64)).round() as u32;
+        let w = ((scaled_w + 1) & !1).max(64);
+        let h = (max_h & !1).max(64);
+        (w, h)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ScreenFps {
+    Fps15,
+    Fps30,
+    #[default]
+    Fps60,
+}
+
+impl ScreenFps {
+    pub const ALL: [Self; 3] = [Self::Fps15, Self::Fps30, Self::Fps60];
+
+    pub fn as_u32(self) -> u32 {
+        match self {
+            Self::Fps15 => 15,
+            Self::Fps30 => 30,
+            Self::Fps60 => 60,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fps15 => "15 FPS",
+            Self::Fps30 => "30 FPS",
+            Self::Fps60 => "60 FPS",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ScreenPreset {
+    /// Balanced low-latency VBV for smooth gaming/video playback.
+    #[default]
+    SmoothVideo,
+    /// Extra bitrate headroom and Lanczos downscaling for crisp text/code clarity.
+    ReadableText,
+    /// Conservative bitrate for slower uplinks.
+    LowBandwidth,
+}
+
+impl ScreenPreset {
+    pub const ALL: [Self; 3] = [Self::SmoothVideo, Self::ReadableText, Self::LowBandwidth];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SmoothVideo => "Smooth Video",
+            Self::ReadableText => "Readable Text",
+            Self::LowBandwidth => "Low Bandwidth",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum VideoEncoderPref {
+    #[default]
+    Auto,
+    Nvenc,
+    MediaFoundation,
+    SoftwareX264,
+}
+
+impl VideoEncoderPref {
+    pub const ALL: [Self; 4] = [
+        Self::Auto,
+        Self::Nvenc,
+        Self::MediaFoundation,
+        Self::SoftwareX264,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Hardware)",
+            Self::Nvenc => "NVIDIA NVENC",
+            Self::MediaFoundation => "Windows MF (HW)",
+            Self::SoftwareX264 => "CPU (libx264)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureSource {
+    Monitor {
+        index: usize,
+        name: String,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+        primary: bool,
+    },
+    Window {
+        hwnd: isize,
+        title: String,
+        width: u32,
+        height: u32,
+    },
+}
+
+impl CaptureSource {
+    pub fn display_name(&self) -> String {
+        match self {
+            Self::Monitor {
+                index,
+                name,
+                width,
+                height,
+                refresh_hz,
+                primary,
+                ..
+            } => {
+                let tag = if *primary { " (Primary)" } else { "" };
+                let hz = if *refresh_hz > 0 {
+                    format!(" @{refresh_hz}Hz")
+                } else {
+                    String::new()
+                };
+                format!("Screen {} · {name}{tag} ({width}×{height}{hz})", index + 1)
+            }
+            Self::Window {
+                title,
+                width,
+                height,
+                ..
+            } => format!("{title} ({width}×{height})"),
+        }
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Monitor { width, height, .. } | Self::Window { width, height, .. } => {
+                (*width, *height)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenShareConfig {
+    pub source: CaptureSource,
+    pub quality: ScreenQuality,
+    pub fps: ScreenFps,
+    pub preset: ScreenPreset,
+    pub encoder_pref: VideoEncoderPref,
+    pub share_audio: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ScreenShareStatus {
+    #[default]
+    Idle,
+    Signaling,
+    Connecting,
+    Live,
+    Paused,
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamServerInfo {
+    pub stream_key: String,
+    pub rtc_server_id: String,
+    pub guild_id: Option<String>,
+    pub channel_id: String,
+    pub endpoint: String,
+    pub token: String,
+    pub session_id: String,
+    pub user_id: String,
+    pub is_watch: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ScreenShareStats {
+    pub encoder_name: String,
+    pub capture_backend: String,
+    pub width: u32,
+    pub height: u32,
+    pub target_fps: u32,
+    pub actual_fps: f32,
+    pub bitrate_kbps: u32,
+    pub frames_sent: u64,
+    pub packets_sent: u64,
+    pub rtx_retransmits: u64,
+    pub frames_dropped: u64,
+    pub keyframe_count: u64,
+    pub avg_encode_ms: f32,
+    pub dave_active: bool,
+}
+
+#[derive(Default)]
+pub struct ScreenShareState {
+    pub status: ScreenShareStatus,
+    pub active_stream_key: Option<String>,
+    pub active_config: Option<ScreenShareConfig>,
+    pub paused: bool,
+    pub viewer_ids: Vec<String>,
+    pub stats: ScreenShareStats,
+    pub available_sources: Vec<CaptureSource>,
+    pub detected_encoders: Vec<String>,
+    pub ffmpeg_available: bool,
+    /// Pending Go Live signaling handshake (broadcast).
+    pub pending_rtc_server_id: Option<String>,
+    pub pending_stream_key: Option<String>,
+    pub pending_stream_server: Option<(String, String, String)>, // (stream_key, endpoint, token)
+    pub pending_connect: Option<StreamServerInfo>,
+    pub pending_stop: bool,
+    /// Watching another user's stream.
+    pub watching_stream_key: Option<String>,
+    pub watching_streamer_id: Option<String>,
+    pub watching_status: ScreenShareStatus,
+    pub watching_frame: Option<egui::ColorImage>,
+    pub watching_frame_seq: u64,
+    pub watching_fps: f32,
+    pub watching_resolution: (u32, u32),
+    pub pending_watch_rtc_server_id: Option<String>,
+    pub pending_watch_server: Option<(String, String, String)>,
+    pub pending_watch_connect: Option<StreamServerInfo>,
+}
+
+impl ScreenShareState {
+    pub fn is_live(&self) -> bool {
+        matches!(
+            self.status,
+            ScreenShareStatus::Live | ScreenShareStatus::Paused
+        )
+    }
+
+    pub fn try_build_broadcast_connect(
+        &self,
+        voice: &VoiceState,
+        me_user_id: &str,
+    ) -> Option<StreamServerInfo> {
+        let stream_key = self.pending_stream_key.clone()?;
+        let rtc_server_id = self.pending_rtc_server_id.clone()?;
+        let (srv_key, endpoint, token) = self.pending_stream_server.clone()?;
+        if srv_key != stream_key {
+            return None;
+        }
+        let session_id = voice.pending_session_id.clone()?;
+        let channel_id = voice.connected_channel_id.clone()?;
+        Some(StreamServerInfo {
+            stream_key,
+            rtc_server_id,
+            guild_id: voice.connected_guild_id.clone(),
+            channel_id,
+            endpoint,
+            token,
+            session_id,
+            user_id: me_user_id.to_string(),
+            is_watch: false,
+        })
+    }
+
+    pub fn try_build_watch_connect(
+        &self,
+        voice: &VoiceState,
+        me_user_id: &str,
+    ) -> Option<StreamServerInfo> {
+        let stream_key = self.watching_stream_key.clone()?;
+        let rtc_server_id = self.pending_watch_rtc_server_id.clone()?;
+        let (srv_key, endpoint, token) = self.pending_watch_server.clone()?;
+        if srv_key != stream_key {
+            return None;
+        }
+        let session_id = voice.pending_session_id.clone()?;
+        let channel_id = voice.connected_channel_id.clone()?;
+        Some(StreamServerInfo {
+            stream_key,
+            rtc_server_id,
+            guild_id: voice.connected_guild_id.clone(),
+            channel_id,
+            endpoint,
+            token,
+            session_id,
+            user_id: me_user_id.to_string(),
+            is_watch: true,
+        })
     }
 }
 
@@ -617,6 +968,8 @@ pub struct VoiceMemberState {
     pub session_id: String,
     pub self_mute: bool,
     pub self_deaf: bool,
+    pub self_stream: bool,
+    pub self_video: bool,
     pub mute: bool,
     pub deaf: bool,
     pub suppress: bool,
@@ -735,14 +1088,18 @@ pub struct State {
     pub toast: Option<(String, Instant)>,
     pub settings: Settings,
     pub voice: VoiceState,
+    pub screenshare: ScreenShareState,
     pub favorite_gifs: Vec<FavoriteGif>,
     pub frecency_proto_raw: Option<Vec<u8>>,
     pub frecency_loaded: bool,
+    /// Who reacted, keyed by `message_id:emoji:count`; `None` while loading.
+    pub reactors: HashMap<String, Option<Vec<String>>>,
     pub gif_results: Vec<GifSearchItem>,
     pub gif_loading: bool,
     pub forums: HashMap<String, ForumState>,
     /// Custom status / activity line per user ("Playing X").
     pub activities: HashMap<String, String>,
+    pub profiles: HashMap<String, ProfileInfo>,
 }
 
 impl State {
@@ -758,6 +1115,16 @@ impl State {
                 None
             }
         })
+    }
+
+    /// Slowmode delay in seconds for a guild channel (0 = off).
+    pub fn slowmode(&self, channel_id: &str) -> u32 {
+        self.guilds
+            .iter()
+            .flat_map(|g| &g.sections)
+            .flat_map(|s| &s.channels)
+            .find(|c| c.id == channel_id)
+            .map_or(0, |c| c.rate_limit_per_user)
     }
 
     pub fn channel_name(&self, channel_id: &str) -> Option<String> {
@@ -795,6 +1162,42 @@ pub enum GwCmd {
         guild_id: String,
         channel_id: String,
     },
+    /// Op 8 by user id: fetch member objects (roles, nick, server avatar) for these users.
+    RequestMembers {
+        guild_id: String,
+        user_ids: Vec<String>,
+    },
+    /// Op 18: start a Discord Go Live screen share stream.
+    StreamCreate {
+        guild_id: Option<String>,
+        channel_id: String,
+    },
+    /// Op 19: stop a Go Live stream (or stop watching).
+    StreamDelete {
+        stream_key: String,
+    },
+    /// Op 20: watch another user's Go Live stream.
+    StreamWatch {
+        stream_key: String,
+    },
+    /// Op 22: pause or resume an active Go Live stream.
+    StreamSetPaused {
+        stream_key: String,
+        paused: bool,
+    },
+}
+
+pub enum ScreenShareCmd {
+    RefreshSources,
+    StartBroadcast {
+        info: StreamServerInfo,
+        config: ScreenShareConfig,
+    },
+    UpdateConfig(ScreenShareConfig),
+    SetPaused(bool),
+    StopBroadcast,
+    StartWatch(StreamServerInfo),
+    StopWatch,
 }
 
 pub enum VoiceCmd {
@@ -842,6 +1245,12 @@ pub enum Cmd {
         message_id: String,
     },
     CloseDm(String),
+    FetchReactors {
+        channel_id: String,
+        message_id: String,
+        emoji: String,
+        key: String,
+    },
     ToggleReaction {
         channel_id: String,
         message_id: String,
@@ -871,16 +1280,50 @@ pub enum Cmd {
     LoadForum(String),
     /// Sync the server rail order/folders to the account (settings-proto/1 field 14).
     SaveGuildFolders(Vec<GuildFolder>),
+    /// Fetch a user's profile (badges, bio, banner) in a guild context.
+    FetchProfile {
+        user_id: String,
+        guild_id: Option<String>,
+    },
 }
 
 // --- CDN & link helpers ---
 
+/// User avatar URL; users without one get Discord's default avatar for their id.
 pub fn avatar_url_sized(user_id: &str, hash: Option<&str>, size: u32) -> Option<String> {
     if user_id.is_empty() {
         return None;
     }
-    hash.filter(|h| !h.is_empty())
-        .map(|h| format!("https://cdn.discordapp.com/avatars/{user_id}/{h}.png?size={size}"))
+    Some(match hash.filter(|h| !h.is_empty()) {
+        Some(h) => format!("https://cdn.discordapp.com/avatars/{user_id}/{h}.png?size={size}"),
+        None => {
+            let index = user_id.parse::<u64>().map_or(0, |id| (id >> 22) % 6);
+            format!("https://cdn.discordapp.com/embed/avatars/{index}.png")
+        }
+    })
+}
+
+pub fn role_icon_url(role_id: &str, icon: &str) -> String {
+    format!("https://cdn.discordapp.com/role-icons/{role_id}/{icon}.png?size=48")
+}
+
+pub fn decoration_url(asset: &str) -> String {
+    format!("https://cdn.discordapp.com/avatar-decoration-presets/{asset}.png?size=160&passthrough=false")
+}
+
+/// Profile details from GET /users/{id}/profile.
+#[derive(Debug, Clone, Default)]
+pub struct ProfileInfo {
+    pub bio: String,
+    pub pronouns: String,
+    pub banner_url: Option<String>,
+    pub accent_color: Option<u32>,
+    /// (description, icon URL)
+    pub badges: Vec<(String, String)>,
+    pub premium_since: Option<String>,
+    pub premium_guild_since: Option<String>,
+    pub created_at: Option<String>,
+    pub loading: bool,
 }
 
 pub fn server_avatar_url_sized(

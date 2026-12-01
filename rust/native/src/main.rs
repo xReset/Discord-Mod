@@ -18,7 +18,11 @@ mod media;
 mod model;
 mod rail;
 mod rest;
+mod screenshare;
+mod screenshare_capture;
+mod screenshare_rtp;
 mod settings;
+mod shortcut;
 mod theme;
 mod voice;
 mod voice_audio;
@@ -27,12 +31,14 @@ mod voice_crypto;
 use eframe::egui;
 use media::{MediaAction, TextureCache};
 use model::{
-    message_link, Chan, ChanKind, Cmd, FavoriteGif, GwCmd, Msg, PendingUpload, PresenceStatus,
-    ResolveCtx, State, VoiceCmd, VoiceConnectionStatus,
+    message_link, CaptureSource, Chan, ChanKind, Cmd, FavoriteGif, GwCmd, Msg, PendingUpload,
+    PresenceStatus, ResolveCtx, ScreenFps, ScreenPreset, ScreenQuality, ScreenShareCmd,
+    ScreenShareConfig, ScreenShareStatus, State, VideoEncoderPref, VoiceCmd,
+    VoiceConnectionStatus,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 fn load_token() -> Option<String> {
@@ -80,6 +86,11 @@ struct Modals {
     gif_picker: bool,
     gif_tab_favorites: bool,
     gif_query: String,
+    /// Focus the GIF picker's search/filter box on the next frame.
+    gif_focus: bool,
+    /// Live search: last query sent, and the latest edit waiting out the debounce.
+    gif_sent_query: String,
+    gif_pending: Option<(String, Instant)>,
     gif_fav_filter: String,
     emoji_picker: bool,
     emoji_query: String,
@@ -102,6 +113,9 @@ impl Default for Modals {
             gif_picker: false,
             gif_tab_favorites: true,
             gif_query: String::new(),
+            gif_focus: false,
+            gif_sent_query: String::new(),
+            gif_pending: None,
             gif_fav_filter: String::new(),
             emoji_picker: false,
             emoji_query: String::new(),
@@ -116,6 +130,11 @@ struct App {
     cmds: mpsc::UnboundedSender<Cmd>,
     gw_cmds: mpsc::UnboundedSender<GwCmd>,
     voice_cmds: mpsc::UnboundedSender<VoiceCmd>,
+    screen_cmds: mpsc::UnboundedSender<ScreenShareCmd>,
+    show_screen_picker: bool,
+    selected_source_idx: usize,
+    watch_tex: Option<egui::TextureHandle>,
+    watch_tex_seq: u64,
     tex: TextureCache,
     guild: Option<String>, // None = DMs
     channel: Option<String>,
@@ -134,12 +153,18 @@ struct App {
     scroll_to_bottom: bool,
     focus_input: bool,
     paste_was_down: bool,
+    /// Composer GIF button, so a click on it is not an outside click for the picker.
+    gif_btn_rect: Option<egui::Rect>,
+    /// Per-channel slowmode cooldown end, set when we send a message.
+    slowmode_until: HashMap<String, Instant>,
     /// Highlighted row in the @mention autocomplete.
     mention_sel: usize,
     /// Mentions picked from autocomplete: ("@Name", user id), resolved to <@id> on send.
     picked_mentions: Vec<(String, String)>,
     /// Folder rename text per folder key while its context menu is open.
     folder_name_buf: HashMap<String, String>,
+    /// "guild:user" pairs already requested via op 8.
+    requested_members: HashSet<String>,
     /// Open user profile card: (guild, user id, anchor).
     profile: Option<ProfileTarget>,
     /// Last member-search query sent to the gateway (avoids resending every frame).
@@ -190,6 +215,8 @@ impl App {
     }
 
     fn disconnect_voice(&mut self, st: &mut State) {
+        self.stop_screenshare(st);
+        self.stop_watching_stream(st);
         let leave_guild = st.voice.connected_guild_id.clone();
         if leave_guild.is_some() || st.voice.connected_channel_id.is_some() {
             let _ = self.gw_cmds.send(GwCmd::UpdateVoiceState {
@@ -213,6 +240,110 @@ impl App {
         st.voice.ping_ms = None;
         st.voice.input_level = 0.0;
         st.voice.speaking_users.clear();
+    }
+
+    fn start_or_update_screenshare(&mut self, st: &mut State, config: ScreenShareConfig) {
+        if !st.screenshare.ffmpeg_available {
+            st.set_toast("FFmpeg not found in PATH — required for screen sharing");
+            return;
+        }
+        let Some(channel_id) = st.voice.connected_channel_id.clone() else {
+            st.set_toast("Join a voice channel before sharing your screen");
+            return;
+        };
+        let guild_id = st.voice.connected_guild_id.clone();
+
+        // Persist user's chosen quality/FPS/preset/encoder preferences.
+        st.settings.screen_quality = config.quality;
+        st.settings.screen_fps = config.fps;
+        st.settings.screen_preset = config.preset;
+        st.settings.screen_encoder = config.encoder_pref;
+        st.settings.screen_share_audio = config.share_audio;
+        let _ = settings::save_settings(&st.settings);
+
+        if st.screenshare.is_live() {
+            st.screenshare.active_config = Some(config.clone());
+            let _ = self.screen_cmds.send(ScreenShareCmd::UpdateConfig(config));
+            st.set_toast("Updated stream quality");
+            return;
+        }
+
+        st.screenshare.active_config = Some(config);
+        st.screenshare.status = ScreenShareStatus::Signaling;
+        st.screenshare.paused = false;
+        st.screenshare.pending_stream_key = None;
+        st.screenshare.pending_rtc_server_id = None;
+        st.screenshare.pending_stream_server = None;
+        st.screenshare.pending_connect = None;
+        st.screenshare.pending_stop = false;
+
+        let _ = self.gw_cmds.send(GwCmd::StreamCreate {
+            guild_id,
+            channel_id,
+        });
+    }
+
+    fn stop_screenshare(&mut self, st: &mut State) {
+        if let Some(key) = st
+            .screenshare
+            .active_stream_key
+            .take()
+            .or_else(|| st.screenshare.pending_stream_key.take())
+        {
+            let _ = self.gw_cmds.send(GwCmd::StreamDelete { stream_key: key });
+        }
+        let _ = self.screen_cmds.send(ScreenShareCmd::StopBroadcast);
+        st.screenshare.status = ScreenShareStatus::Idle;
+        st.screenshare.paused = false;
+        st.screenshare.viewer_ids.clear();
+        st.screenshare.pending_rtc_server_id = None;
+        st.screenshare.pending_stream_server = None;
+        st.screenshare.pending_connect = None;
+        st.screenshare.pending_stop = false;
+    }
+
+    fn toggle_screenshare_pause(&mut self, st: &mut State) {
+        let next = !st.screenshare.paused;
+        st.screenshare.paused = next;
+        if let Some(key) = st.screenshare.active_stream_key.clone() {
+            let _ = self.gw_cmds.send(GwCmd::StreamSetPaused {
+                stream_key: key,
+                paused: next,
+            });
+        }
+        let _ = self.screen_cmds.send(ScreenShareCmd::SetPaused(next));
+    }
+
+    fn watch_user_stream(
+        &mut self,
+        st: &mut State,
+        guild_id: Option<String>,
+        channel_id: String,
+        streamer_id: String,
+    ) {
+        let stream_key = match guild_id {
+            Some(gid) => format!("guild:{gid}:{channel_id}:{streamer_id}"),
+            None => format!("call:{channel_id}:{streamer_id}"),
+        };
+        st.screenshare.watching_stream_key = Some(stream_key.clone());
+        st.screenshare.watching_streamer_id = Some(streamer_id);
+        st.screenshare.watching_status = ScreenShareStatus::Signaling;
+        st.screenshare.watching_frame = None;
+        st.screenshare.pending_watch_rtc_server_id = None;
+        st.screenshare.pending_watch_server = None;
+        st.screenshare.pending_watch_connect = None;
+        let _ = self.gw_cmds.send(GwCmd::StreamWatch { stream_key });
+    }
+
+    fn stop_watching_stream(&mut self, st: &mut State) {
+        if let Some(key) = st.screenshare.watching_stream_key.take() {
+            let _ = self.gw_cmds.send(GwCmd::StreamDelete { stream_key: key });
+        }
+        let _ = self.screen_cmds.send(ScreenShareCmd::StopWatch);
+        st.screenshare.watching_streamer_id = None;
+        st.screenshare.watching_status = ScreenShareStatus::Idle;
+        st.screenshare.watching_frame = None;
+        self.watch_tex = None;
     }
 
     fn toggle_voice_mute(&mut self, st: &mut State) {
@@ -355,7 +486,18 @@ impl App {
                 })
                 .collect()
         });
-        if !typed.is_empty() {
+        if typed.is_empty() {
+            return;
+        }
+        // An open GIF picker takes the keystrokes, like Discord's picker search box.
+        if self.modals.gif_picker {
+            if self.modals.gif_tab_favorites {
+                self.modals.gif_fav_filter.push_str(&typed);
+            } else {
+                self.modals.gif_query.push_str(&typed);
+            }
+            self.modals.gif_focus = true;
+        } else {
             self.input.push_str(&typed);
             self.focus_input = true;
         }
@@ -625,6 +767,17 @@ impl App {
                     Ok(()) => st.set_toast(format!("Copied {label}")),
                     Err(e) => st.set_toast(format!("Copy failed: {e}")),
                 },
+                MediaAction::FetchReactors { message_id, emoji, key } => {
+                    if let Some(ch) = self.channel.as_deref() {
+                        st.reactors.insert(key.clone(), None);
+                        let _ = self.cmds.send(Cmd::FetchReactors {
+                            channel_id: ch.to_string(),
+                            message_id,
+                            emoji,
+                            key,
+                        });
+                    }
+                }
                 MediaAction::ToggleReaction {
                     message_id,
                     emoji,
@@ -677,7 +830,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let st_arc = self.st.clone();
-        let mut st_guard = st_arc.lock().unwrap();
+        let mut st_guard = st_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let st = &mut *st_guard;
 
         // Auto-mute every server (re-runs when new guilds appear).
@@ -769,6 +922,11 @@ impl eframe::App for App {
         let mut hovered_any_channel = false;
         let mut join_voice: Option<(String, String, String)> = None;
         let mut do_disconnect_voice = false;
+        let mut open_screen_picker = false;
+        let mut do_stop_screenshare = false;
+        let mut do_toggle_screen_pause = false;
+        let mut watch_stream_req: Option<(Option<String>, String, String)> = None;
+        let mut do_stop_watch = false;
         let mut do_toggle_mute = false;
         let mut do_toggle_deaf = false;
         let mut voice_cfg_changed = false;
@@ -1603,9 +1761,145 @@ impl eframe::App for App {
                                             {
                                                 do_disconnect_voice = true;
                                             }
+                                            let is_streaming = !matches!(
+                                                st.screenshare.status,
+                                                ScreenShareStatus::Idle
+                                            );
+                                            if icons::icon_button(
+                                                ui,
+                                                icons::ph::MONITOR_PLAY,
+                                                if is_streaming {
+                                                    icons::Tone::Active
+                                                } else {
+                                                    icons::Tone::Normal
+                                                },
+                                                if is_streaming {
+                                                    "Stream Settings / Change Quality"
+                                                } else {
+                                                    "Share Your Screen"
+                                                },
+                                            )
+                                            .clicked()
+                                            {
+                                                open_screen_picker = true;
+                                            }
                                         },
                                     );
                                 });
+                                // Active Go Live / Screen Share status strip inside voice panel.
+                                if !matches!(st.screenshare.status, ScreenShareStatus::Idle) {
+                                    ui.add_space(2.0);
+                                    egui::Frame::new()
+                                        .fill(theme::BG_SIDEBAR)
+                                        .corner_radius(4.0)
+                                        .inner_margin(egui::Margin::symmetric(6, 4))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let (badge_txt, badge_col) =
+                                                    match &st.screenshare.status {
+                                                        ScreenShareStatus::Live => {
+                                                            ("LIVE", theme::SNIPE_RED)
+                                                        }
+                                                        ScreenShareStatus::Paused => {
+                                                            ("PAUSED", theme::IDLE)
+                                                        }
+                                                        ScreenShareStatus::Signaling
+                                                        | ScreenShareStatus::Connecting => {
+                                                            ("STARTING…", theme::IDLE)
+                                                        }
+                                                        ScreenShareStatus::Error(_) => {
+                                                            ("ERR", theme::SNIPE_RED)
+                                                        }
+                                                        ScreenShareStatus::Idle => {
+                                                            ("", theme::TEXT_MUTED)
+                                                        }
+                                                    };
+                                                egui::Frame::new()
+                                                    .fill(badge_col)
+                                                    .corner_radius(3.0)
+                                                    .inner_margin(egui::Margin::symmetric(4, 1))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(badge_txt)
+                                                                .size(9.5)
+                                                                .strong()
+                                                                .color(egui::Color32::WHITE),
+                                                        );
+                                                    });
+                                                let stats = &st.screenshare.stats;
+                                                if stats.height > 0 {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{}p {:.0}fps",
+                                                            stats.height,
+                                                            if stats.actual_fps > 0.5 {
+                                                                stats.actual_fps
+                                                            } else {
+                                                                stats.target_fps as f32
+                                                            }
+                                                        ))
+                                                        .small()
+                                                        .color(theme::TEXT_NORMAL),
+                                                    );
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if icons::icon_button_sized(
+                                                            ui,
+                                                            icons::ph::STOP_CIRCLE,
+                                                            icons::Tone::Slashed,
+                                                            "Stop Streaming",
+                                                            22.0,
+                                                            14.0,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            do_stop_screenshare = true;
+                                                        }
+                                                        if icons::icon_button_sized(
+                                                            ui,
+                                                            if st.screenshare.paused {
+                                                                icons::ph::PLAY
+                                                            } else {
+                                                                icons::ph::PAUSE
+                                                            },
+                                                            icons::Tone::Normal,
+                                                            if st.screenshare.paused {
+                                                                "Resume Stream"
+                                                            } else {
+                                                                "Pause Stream"
+                                                            },
+                                                            22.0,
+                                                            14.0,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            do_toggle_screen_pause = true;
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            let stats = &st.screenshare.stats;
+                                            if !stats.encoder_name.is_empty() {
+                                                let viewers = st.screenshare.viewer_ids.len();
+                                                let mbps = (stats.bitrate_kbps as f32) / 1000.0;
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} · {:.1} Mbps · {} viewer{}",
+                                                        stats.encoder_name,
+                                                        mbps,
+                                                        viewers,
+                                                        if viewers == 1 { "" } else { "s" }
+                                                    ))
+                                                    .size(10.0)
+                                                    .color(theme::TEXT_MUTED),
+                                                );
+                                            }
+                                        });
+                                }
                                 if let Some(ch_id) = st.voice.connected_channel_id.clone() {
                                     let ch_name = st
                                         .voice
@@ -1961,6 +2255,28 @@ impl eframe::App for App {
                                                                                             ),
                                                                                     );
                                                                                 }
+                                                                                if vm.self_stream {
+                                                                                    if ui
+                                                                                        .add(
+                                                                                            egui::Button::new(
+                                                                                                egui::RichText::new("LIVE")
+                                                                                                    .size(9.0)
+                                                                                                    .strong()
+                                                                                                    .color(egui::Color32::WHITE),
+                                                                                            )
+                                                                                            .fill(theme::SNIPE_RED)
+                                                                                            .corner_radius(3.0),
+                                                                                        )
+                                                                                        .on_hover_text("Click to watch stream")
+                                                                                        .clicked()
+                                                                                    {
+                                                                                        watch_stream_req = Some((
+                                                                                            vm.guild_id.clone(),
+                                                                                            c.id.clone(),
+                                                                                            vm.user_id.clone(),
+                                                                                        ));
+                                                                                    }
+                                                                                }
                                                                                 if vm.self_deaf
                                                                                     || vm.deaf
                                                                                 {
@@ -2117,6 +2433,10 @@ impl eframe::App for App {
                                                         st.activities.get(uid).map(String::as_str),
                                                         u.is_some_and(|u| u.bot),
                                                         g.owner_id.as_deref() == Some(uid.as_str()),
+                                                        m.is_some_and(|m| {
+                                                            m.premium_since.is_some()
+                                                        }),
+                                                        u.and_then(|u| u.decoration.as_deref()),
                                                     );
                                                     if resp.clicked() {
                                                         open_profile = Some((
@@ -2507,6 +2827,8 @@ impl eframe::App for App {
                                     .clicked()
                                     {
                                         self.pick_upload_files();
+                                        // Enter sends right after attaching, like Discord.
+                                        self.focus_input = true;
                                     }
 
                                     // @mention autocomplete for the token at the end of the input.
@@ -2536,6 +2858,8 @@ impl eframe::App for App {
                                     }
                                     if mention_matches.is_empty() {
                                         self.mention_sel = 0;
+                                        // No completion: Tab does nothing (as in Discord) instead of typing a tab.
+                                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
                                     } else {
                                         self.mention_sel =
                                             self.mention_sel.min(mention_matches.len() - 1);
@@ -2587,16 +2911,29 @@ impl eframe::App for App {
                                         )
                                     };
                                     let desired_w = (ui.available_width() - 134.0).max(80.0);
+                                    let tags: Vec<String> = self.picked_mentions.iter().map(|(t, _)| t.clone()).collect();
+                                    let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap: f32| {
+                                        let mut job = composer_job(text.as_str(), &tags);
+                                        job.wrap.max_width = wrap;
+                                        ui.fonts(|f| f.layout_job(job))
+                                    };
+                                    theme::text_selection_visuals(ui);
                                     let edit_resp = ui.add(
                                         egui::TextEdit::multiline(&mut self.input)
+                                            // Fixed id: the upload strip / reply banner above shift
+                                            // auto ids, which dropped focus after pasting an image.
+                                            .id(egui::Id::new("composer_input"))
                                             .desired_rows(1)
                                             .desired_width(desired_w)
                                             .frame(false)
-                                            .hint_text(hint),
+                                            .hint_text(hint)
+                                            // Keep Tab for completion instead of moving focus away.
+                                            .lock_focus(true)
+                                            .layouter(&mut layouter),
                                     );
                                     if !mention_matches.is_empty() && edit_resp.has_focus() {
-                                        let row_h = 30.0;
-                                        let h = row_h * mention_matches.len() as f32 + 34.0;
+                                        let row_h = 36.0;
+                                        let h = row_h * mention_matches.len() as f32 + 40.0;
                                         let pos = egui::pos2(
                                             edit_resp.rect.left() - 8.0,
                                             edit_resp.rect.top() - h - 12.0,
@@ -2613,37 +2950,72 @@ impl eframe::App for App {
                                                     .inner_margin(egui::Margin::same(8))
                                                     .show(ui, |ui| {
                                                         ui.set_width(edit_resp.rect.width().max(260.0));
-                                                        ui.label(
-                                                            egui::RichText::new(mention_matches[0].section)
-                                                                .small()
-                                                                .strong()
-                                                                .color(theme::TEXT_MUTED),
-                                                        );
-                                                        for (i, c) in
-                                                            mention_matches.iter().enumerate()
-                                                        {
-                                                            let sel = i == self.mention_sel;
-                                                            let label = egui::RichText::new(&c.label)
-                                                                .color(theme::TEXT_PRIMARY);
-                                                            let tex = c.image.as_deref().and_then(|u| {
-                                                                self.tex.get_or_request(ctx, u, &st.images, &self.cmds)
-                                                            });
-                                                            let button = match tex {
-                                                                Some(t) => egui::Button::image_and_text(
-                                                                    egui::Image::new((t, egui::vec2(20.0, 20.0))),
-                                                                    label,
-                                                                ),
-                                                                None => egui::Button::new(label),
-                                                            };
-                                                            let resp = ui.add(
-                                                                button
-                                                                    .selected(sel)
-                                                                    .frame_when_inactive(sel)
-                                                                    .min_size(egui::vec2(
-                                                                        ui.available_width(),
-                                                                        row_h - 4.0,
-                                                                    )),
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                egui::RichText::new(mention_matches[0].section)
+                                                                    .size(11.5)
+                                                                    .strong()
+                                                                    .color(theme::TEXT_MUTED),
                                                             );
+                                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                                ui.label(
+                                                                    egui::RichText::new("TAB or ENTER to select  ·  ↑↓ to move")
+                                                                        .size(10.5)
+                                                                        .color(theme::TEXT_FAINT),
+                                                                );
+                                                            });
+                                                        });
+                                                        ui.add_space(4.0);
+                                                        for (i, c) in mention_matches.iter().enumerate() {
+                                                            let sel = i == self.mention_sel;
+                                                            let (rect, resp) = ui.allocate_exact_size(
+                                                                egui::vec2(ui.available_width(), row_h),
+                                                                egui::Sense::click(),
+                                                            );
+                                                            if sel {
+                                                                ui.painter().rect_filled(rect, 4.0, theme::BG_SELECTED);
+                                                            }
+                                                            let icon_rect = egui::Rect::from_center_size(
+                                                                rect.left_center() + egui::vec2(18.0, 0.0),
+                                                                egui::vec2(22.0, 22.0),
+                                                            );
+                                                            let is_member = c.section == "MEMBERS";
+                                                            match c.image.as_deref().and_then(|u| {
+                                                                self.tex.get_or_request(ctx, u, &st.images, &self.cmds)
+                                                            }) {
+                                                                Some(t) => {
+                                                                    let mut img = egui::Image::new((t, icon_rect.size()));
+                                                                    if is_member {
+                                                                        img = img.corner_radius(11.0);
+                                                                    }
+                                                                    img.paint_at(ui, icon_rect);
+                                                                }
+                                                                None => {
+                                                                    icons::paint_icon(
+                                                                        ui.painter(),
+                                                                        icon_rect.center(),
+                                                                        c.icon.unwrap_or(icons::ph::AT),
+                                                                        18.0,
+                                                                        theme::TEXT_MUTED,
+                                                                    );
+                                                                }
+                                                            }
+                                                            ui.painter().text(
+                                                                rect.left_center() + egui::vec2(38.0, 0.0),
+                                                                egui::Align2::LEFT_CENTER,
+                                                                &c.label,
+                                                                egui::FontId::proportional(15.0),
+                                                                if sel { theme::TEXT_PRIMARY } else { theme::TEXT_NORMAL },
+                                                            );
+                                                            if !c.detail.is_empty() {
+                                                                ui.painter().text(
+                                                                    rect.right_center() - egui::vec2(10.0, 0.0),
+                                                                    egui::Align2::RIGHT_CENTER,
+                                                                    &c.detail,
+                                                                    egui::FontId::proportional(12.5),
+                                                                    theme::TEXT_MUTED,
+                                                                );
+                                                            }
                                                             if resp.hovered() {
                                                                 self.mention_sel = i;
                                                             }
@@ -2688,6 +3060,7 @@ impl eframe::App for App {
                                             self.uploads.push(img_up);
                                             st.set_toast("Attached clipboard image");
                                         }
+                                        self.focus_input = true;
                                     }
 
                                     // Up arrow in empty input edits your last own message.
@@ -2727,7 +3100,7 @@ impl eframe::App for App {
                                         }
                                     }
 
-                                    if icons::icon_button(
+                                    let gif_btn = icons::icon_button(
                                         ui,
                                         icons::ph::GIF,
                                         if self.modals.gif_picker {
@@ -2736,11 +3109,12 @@ impl eframe::App for App {
                                             icons::Tone::Normal
                                         },
                                         "Open GIF picker",
-                                    )
-                                    .clicked()
-                                    {
+                                    );
+                                    self.gif_btn_rect = Some(gif_btn.rect);
+                                    if gif_btn.clicked() {
                                         self.modals.gif_picker = !self.modals.gif_picker;
                                         if self.modals.gif_picker {
+                                            self.modals.gif_focus = true;
                                             self.modals.emoji_picker = false;
                                             if !st.frecency_loaded {
                                                 let _ = self.cmds.send(Cmd::FetchFrecency);
@@ -2797,21 +3171,33 @@ impl eframe::App for App {
                                                 send_cmd = Some(Cmd::Edit {
                                                     channel_id: ch_id.clone(),
                                                     message_id: ed.message_id,
-                                                    content: emoji::expand_shortcodes(&cleaned),
+                                                    content: emoji::expand_shortcodes(&resolve_mentions(
+                                                        cleaned.clone(),
+                                                        &std::mem::take(&mut self.picked_mentions),
+                                                    )),
                                                 });
                                             }
                                             self.input.clear();
                                             edit_resp.request_focus();
+                                            self.focus_input = true;
                                         } else if !cleaned.is_empty() || !self.uploads.is_empty() {
-                                            let cleaned = resolve_mentions(
-                                                emoji::expand_shortcodes(&cleaned),
+                                            // Picked tags first, so a custom :name: is not taken by a standard emoji.
+                                            let cleaned = emoji::expand_shortcodes(&resolve_mentions(
+                                                cleaned,
                                                 &std::mem::take(&mut self.picked_mentions),
-                                            );
+                                            ));
                                             let uploads = std::mem::take(&mut self.uploads);
                                             let reply = self
                                                 .reply_to
                                                 .take()
                                                 .map(|r| r.message_id);
+                                            let delay = st.slowmode(&ch_id);
+                                            if delay > 0 {
+                                                self.slowmode_until.insert(
+                                                    ch_id.clone(),
+                                                    Instant::now() + Duration::from_secs(delay as u64),
+                                                );
+                                            }
                                             send_cmd = Some(Cmd::Send {
                                                 channel_id: ch_id.clone(),
                                                 content: cleaned,
@@ -2821,10 +3207,51 @@ impl eframe::App for App {
                                             self.input.clear();
                                             self.scroll_to_bottom = true;
                                             edit_resp.request_focus();
+                                            // Re-focus next frame too: the composer relayout after send dropped focus.
+                                            self.focus_input = true;
                                         }
                                     }
                                 });
                             });
+
+                        // Slowmode indicator under the composer, right-aligned like Discord.
+                        let delay = st.slowmode(&ch_id);
+                        if delay > 0 {
+                            let left = self
+                                .slowmode_until
+                                .get(&ch_id)
+                                .map(|t| t.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u64)
+                                .unwrap_or(0);
+                            ui.add_space(2.0);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let tip = format!(
+                                    "Slowmode is enabled. Members can send one message every {}.",
+                                    slowmode_label(delay)
+                                );
+                                let color = if left > 0 { theme::TEXT_NORMAL } else { theme::TEXT_MUTED };
+                                if left > 0 {
+                                    ui.label(
+                                        egui::RichText::new(format!("{:02}:{:02}", left / 60, left % 60))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(color),
+                                    )
+                                    .on_hover_text(&tip);
+                                    ctx.request_repaint_after(Duration::from_millis(250));
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new("Slowmode is enabled")
+                                            .size(12.0)
+                                            .color(color),
+                                    )
+                                    .on_hover_text(&tip);
+                                }
+                                ui.label(
+                                    egui::RichText::new(icons::ph::TIMER).size(14.0).color(color),
+                                )
+                                .on_hover_text(&tip);
+                            });
+                        }
                     });
 
                 // Message timeline ScrollArea.
@@ -2842,6 +3269,12 @@ impl eframe::App for App {
 
                 let scroll = egui::ScrollArea::vertical()
                     .id_salt(("messages_scroll", &ch_id))
+                    // Wheel and scrollbar only: a drag that starts a few pixels off the text
+                    // must select text, not scroll the chat.
+                    .scroll_source(
+                        egui::scroll_area::ScrollSource::MOUSE_WHEEL
+                            | egui::scroll_area::ScrollSource::SCROLL_BAR,
+                    )
                     .stick_to_bottom(true)
                     .auto_shrink(false);
                 // Jump to the end by scrolling to the last laid-out row, not via an f32::MAX
@@ -2849,7 +3282,33 @@ impl eframe::App for App {
                 let jump_to_end = std::mem::take(&mut self.scroll_to_bottom);
 
                 let mut load_older: Option<(String, String)> = None;
+                let mut missing_members: Vec<(String, String)> = Vec::new();
                 scroll.show(ui, |ui| {
+                    theme::text_selection_visuals(ui);
+                    // Drag-selecting text past the top/bottom edge scrolls the chat, so long
+                    // selections work like in Discord. Speed grows with distance past the edge.
+                    let view = ui.clip_rect();
+                    let drag = ui.input(|i| {
+                        let p = &i.pointer;
+                        match (p.primary_down(), p.press_origin(), p.interact_pos()) {
+                            (true, Some(o), Some(pos)) if view.contains(o) => Some(pos.y),
+                            _ => None,
+                        }
+                    });
+                    if let Some(y) = drag {
+                        let margin = 24.0;
+                        let dy = if y < view.top() + margin {
+                            (view.top() + margin - y).min(200.0)
+                        } else if y > view.bottom() - margin {
+                            -(y - (view.bottom() - margin)).min(200.0)
+                        } else {
+                            0.0
+                        };
+                        if dy != 0.0 {
+                            ui.scroll_with_delta(egui::vec2(0.0, dy * 0.25));
+                            ctx.request_repaint();
+                        }
+                    }
                     egui::Frame::new()
                         .inner_margin(egui::Margin::symmetric(14, 8))
                         .show(ui, |ui| {
@@ -2886,6 +3345,25 @@ impl eframe::App for App {
                                     {
                                         continue;
                                     }
+                                    // Resolve the author against the live member cache so role colors,
+                                    // nicknames and server avatars follow member updates.
+                                    let live_guild = m
+                                        .guild_id
+                                        .as_deref()
+                                        .or(self.guild.as_deref())
+                                        .and_then(|gid| st.guilds.iter().find(|g| g.id == gid));
+                                    let live_member =
+                                        live_guild.and_then(|g| g.members.get(&m.author_id));
+                                    if let (Some(g), None) = (live_guild, live_member) {
+                                        if !m.bot
+                                            && self
+                                                .requested_members
+                                                .insert(format!("{}:{}", g.id, m.author_id))
+                                        {
+                                            missing_members.push((g.id.clone(), m.author_id.clone()));
+                                        }
+                                    }
+                                    let author = AuthorView::new(st, live_guild, live_member, m);
 
                                     // Date divider when local day changes.
                                     if let Some(prev) = prev_msg {
@@ -2940,6 +3418,7 @@ impl eframe::App for App {
                                         ));
 
                                     let row_bg_slot = ui.painter().add(egui::Shape::Noop);
+                                    let gold_bar = m.mentions_me && !m.ghost_ping && !m.deleted;
                                     let row_resp = row_frame.show(ui, |ui| {
                                         #[allow(deprecated)] // UiBuilder::sense needs a Frame rewrite; this registers beneath children.
                                         let row_click = ui.interact_bg(egui::Sense::click());
@@ -2992,11 +3471,14 @@ impl eframe::App for App {
                                                     &mut self.tex,
                                                     &st.images,
                                                     &self.cmds,
-                                                    m.display_avatar(),
-                                                    &m.author,
+                                                    author.avatar.as_deref(),
+                                                    &author.name,
                                                     38.0,
                                                     None,
                                                 );
+                                                if let Some(deco) = &author.decoration {
+                                                    paint_decoration(ui, ctx, &mut self.tex, &st.images, &self.cmds, av_resp.rect, deco);
+                                                }
                                                 if av_resp.clicked() {
                                                     open_profile = Some((
                                                         m.guild_id.clone().or(self.guild.clone()),
@@ -3028,19 +3510,27 @@ impl eframe::App for App {
                                                 if !grouped {
                                                     ui.horizontal_wrapped(|ui| {
                                                         ui.spacing_mut().item_spacing.x = 6.0;
-                                                        let name_color = m
-                                                            .author_color
+                                                        let name_color = author
+                                                            .color
                                                             .map(|[r, g, b]| {
                                                                 egui::Color32::from_rgb(r, g, b)
                                                             })
                                                             .unwrap_or(theme::TEXT_PRIMARY);
                                                         let name_resp = ui.add(
                                                             egui::Label::new(
-                                                                egui::RichText::new(&m.author)
+                                                                egui::RichText::new(&author.name)
                                                                     .strong()
                                                                     .color(name_color),
                                                             )
                                                             .sense(egui::Sense::click()),
+                                                        );
+                                                        draw_name_badges(
+                                                            ui,
+                                                            ctx,
+                                                            &mut self.tex,
+                                                            &st.images,
+                                                            &self.cmds,
+                                                            &author,
                                                         );
                                                         if name_resp
                                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -3305,6 +3795,7 @@ impl eframe::App for App {
                                                         &self.cmds,
                                                         &m.id,
                                                         &m.reactions,
+                                                        &st.reactors,
                                                         &mut media_actions,
                                                     );
                                                 }
@@ -3334,6 +3825,15 @@ impl eframe::App for App {
                                     let row_hovered = ui.rect_contains_pointer(hover_check_rect)
                                         || on_bar
                                         || row_click.context_menu_opened();
+                                    if gold_bar {
+                                        // Discord marks messages that mention you with a gold left bar.
+                                        let r = row_resp.response.rect;
+                                        ui.painter().rect_filled(
+                                            egui::Rect::from_min_max(r.left_top(), egui::pos2(r.left() + 2.0, r.bottom())),
+                                            0.0,
+                                            theme::GHOST_ORANGE,
+                                        );
+                                    }
                                     if row_hovered && row_bg == egui::Color32::TRANSPARENT {
                                         ui.painter().set(
                                             row_bg_slot,
@@ -3344,7 +3844,10 @@ impl eframe::App for App {
                                             ),
                                         );
                                     }
-                                    if row_hovered {
+                                    // No hover bar mid drag-select: its layer cut the selection off.
+                                    let selecting = ctx.input(|i| i.pointer.primary_down())
+                                        && !on_bar;
+                                    if row_hovered && !selecting {
                                         let bar_pos = bar_rect.min;
                                         egui::Area::new(ui.id().with(("msg_hover_bar", &m.id)))
                                             .fixed_pos(bar_pos)
@@ -3554,6 +4057,19 @@ impl eframe::App for App {
                         ui.scroll_to_cursor(Some(egui::Align::Max));
                     }
                 });
+                // Fetch member objects (roles, nick, server avatar) for authors we have not seen.
+                let mut by_guild: HashMap<String, Vec<String>> = HashMap::new();
+                for (g, u) in missing_members {
+                    by_guild.entry(g).or_default().push(u);
+                }
+                for (guild_id, ids) in by_guild {
+                    for chunk in ids.chunks(100) {
+                        let _ = self.gw_cmds.send(GwCmd::RequestMembers {
+                            guild_id: guild_id.clone(),
+                            user_ids: chunk.to_vec(),
+                        });
+                    }
+                }
                 if let Some((ch, before)) = load_older {
                     st.loading_older.insert(ch.clone());
                     let _ = self.cmds.send(Cmd::LoadBefore(ch, before));
@@ -4104,7 +4620,7 @@ impl eframe::App for App {
         if self.modals.gif_picker {
             let mut open = self.modals.gif_picker;
             let mut close_now = false;
-            egui::Window::new("GIF Picker")
+            let win = egui::Window::new("GIF Picker")
                 .open(&mut open)
                 .collapsible(false)
                 .default_size([520.0, 480.0])
@@ -4120,6 +4636,7 @@ impl eframe::App for App {
                             .clicked()
                         {
                             self.modals.gif_tab_favorites = true;
+                            self.modals.gif_focus = true;
                             if !st.frecency_loaded {
                                 let _ = self.cmds.send(Cmd::FetchFrecency);
                             }
@@ -4132,6 +4649,7 @@ impl eframe::App for App {
                             .clicked()
                         {
                             self.modals.gif_tab_favorites = false;
+                            self.modals.gif_focus = true;
                             if st.gif_results.is_empty() && !st.gif_loading {
                                 let _ = self.cmds.send(Cmd::TrendingGifs);
                             }
@@ -4153,11 +4671,14 @@ impl eframe::App for App {
                     ui.separator();
 
                     if self.modals.gif_tab_favorites {
-                        ui.add(
+                        let r = ui.add(
                             egui::TextEdit::singleline(&mut self.modals.gif_fav_filter)
                                 .hint_text("Filter favorited GIFs by URL/name…")
                                 .desired_width(ui.available_width()),
                         );
+                        if std::mem::take(&mut self.modals.gif_focus) {
+                            focus_text_end(ctx, &r, self.modals.gif_fav_filter.chars().count());
+                        }
                         ui.add_space(6.0);
                         if !st.frecency_loaded {
                             ui.horizontal(|ui| {
@@ -4321,6 +4842,9 @@ impl eframe::App for App {
                                     .hint_text("Search Tenor GIFs…")
                                     .desired_width((ui.available_width() - 135.0).max(120.0)),
                             );
+                            if std::mem::take(&mut self.modals.gif_focus) {
+                                focus_text_end(ctx, &r, self.modals.gif_query.chars().count());
+                            }
                             let enter =
                                 r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             if (ui.button("Search").clicked() || enter)
@@ -4334,6 +4858,29 @@ impl eframe::App for App {
                                 let _ = self.cmds.send(Cmd::TrendingGifs);
                             }
                         });
+                        // Search as you type, 300 ms after the last keystroke.
+                        let q = self.modals.gif_query.trim().to_owned();
+                        if q != self.modals.gif_sent_query {
+                            match &self.modals.gif_pending {
+                                Some((p, at)) if *p == q => {
+                                    if at.elapsed() >= Duration::from_millis(300) {
+                                        let _ = self.cmds.send(if q.is_empty() {
+                                            Cmd::TrendingGifs
+                                        } else {
+                                            Cmd::SearchGifs(q.clone())
+                                        });
+                                        self.modals.gif_sent_query = q;
+                                        self.modals.gif_pending = None;
+                                    } else {
+                                        ctx.request_repaint_after(Duration::from_millis(50));
+                                    }
+                                }
+                                _ => {
+                                    self.modals.gif_pending = Some((q, Instant::now()));
+                                    ctx.request_repaint_after(Duration::from_millis(50));
+                                }
+                            }
+                        }
                         ui.add_space(6.0);
                         if st.gif_loading {
                             ui.horizontal(|ui| {
@@ -4491,6 +5038,19 @@ impl eframe::App for App {
                         }
                     }
                 });
+            // Clicking anywhere outside the picker (e.g. back on the chat) closes it, like Discord.
+            if let Some(win) = win {
+                let outside = ctx.input(|i| {
+                    i.pointer.any_pressed()
+                        && i.pointer.interact_pos().is_some_and(|p| {
+                            !win.response.rect.contains(p)
+                                && !self.gif_btn_rect.is_some_and(|b| b.contains(p))
+                        })
+                });
+                if outside {
+                    close_now = true;
+                }
+            }
             self.modals.gif_picker = open && !close_now;
         }
 
@@ -4553,10 +5113,13 @@ impl eframe::App for App {
                                         if resp.hovered() {
                                             ui.painter().rect_filled(rect, 4.0, theme::BG_SELECTED);
                                         }
-                                        if let Some(tex_id) = self
-                                            .tex
-                                            .get_or_request(ctx, &url, &st.images, &self.cmds)
-                                        {
+                                        // Off-screen emoji must not take texture memory.
+                                        let tex = if ui.is_rect_visible(rect) {
+                                            self.tex.get_or_request(ctx, &url, &st.images, &self.cmds)
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(tex_id) = tex {
                                             ui.painter().image(
                                                 tex_id,
                                                 rect.shrink(2.0),
@@ -4653,6 +5216,12 @@ impl eframe::App for App {
 
         // ===================== USER PROFILE CARD =====================
         if let Some(p) = open_profile.take() {
+            if !st.profiles.contains_key(&p.1) {
+                let _ = self.cmds.send(Cmd::FetchProfile {
+                    user_id: p.1.clone(),
+                    guild_id: p.0.clone(),
+                });
+            }
             self.profile = Some(p);
         }
         if let Some((gid, uid, anchor)) = self.profile.clone() {
@@ -4691,7 +5260,7 @@ impl eframe::App for App {
                 let tag = format!("@{name}");
                 self.input.push_str(&tag);
                 self.input.push(' ');
-                self.picked_mentions.push((tag, id));
+                self.picked_mentions.push((tag, format!("<@{id}>")));
                 self.focus_input = true;
                 close = true;
             }
@@ -4780,6 +5349,23 @@ impl eframe::App for App {
                         });
                 });
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+
+        // Free decoded pixels that now live on the GPU; evicted ones re-load (disk cache) on demand.
+        for url in self.tex.uploaded.drain(..) {
+            if let Some(img) = st.images.get_mut(&url) {
+                if matches!(
+                    img,
+                    model::ImgState::Ready(_) | model::ImgState::Animated(_)
+                ) {
+                    *img = model::ImgState::Uploaded;
+                }
+            }
+        }
+        for url in self.tex.evicted.drain(..) {
+            if matches!(st.images.get(&url), Some(model::ImgState::Uploaded)) {
+                st.images.remove(&url);
+            }
         }
 
         // ===================== APPLY DEFERRED MUTATIONS =====================
@@ -4923,8 +5509,310 @@ impl eframe::App for App {
         if do_disconnect_voice {
             self.disconnect_voice(st);
         }
+        if open_screen_picker {
+            self.show_screen_picker = true;
+            let _ = self.screen_cmds.send(ScreenShareCmd::RefreshSources);
+        }
+        if do_stop_screenshare {
+            self.stop_screenshare(st);
+        }
+        if do_toggle_screen_pause {
+            self.toggle_screenshare_pause(st);
+        }
+        if let Some((gid, cid, uid)) = watch_stream_req {
+            self.watch_user_stream(st, gid, cid, uid);
+        }
         if let Some((gid, cid, cname)) = join_voice {
             self.join_voice_channel(st, gid, cid, cname);
+        }
+
+        // Screen Share Picker modal (monitors, windows, 480p/720p/1080p/1440p/Source, 15/30/60 FPS, presets, encoder).
+        if self.show_screen_picker {
+            let mut open = self.show_screen_picker;
+            let mut start_cfg: Option<ScreenShareConfig> = None;
+            let mut do_refresh_sources = false;
+            egui::Window::new("Share Your Screen")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .min_width(480.0)
+                .show(ctx, |ui| {
+                    if !st.screenshare.ffmpeg_available {
+                        ui.label(
+                            egui::RichText::new("FFmpeg was not found in PATH. Install FFmpeg to enable screen sharing.")
+                                .color(theme::SNIPE_RED),
+                        );
+                        return;
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Select a Screen or Window")
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Refresh").clicked() {
+                                do_refresh_sources = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+
+                    if self.selected_source_idx >= st.screenshare.available_sources.len() {
+                        self.selected_source_idx = 0;
+                    }
+
+                    egui::ScrollArea::vertical()
+                        .max_height(190.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("SCREENS")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            for (idx, src) in st.screenshare.available_sources.iter().enumerate() {
+                                if matches!(src, CaptureSource::Monitor { .. }) {
+                                    let selected = self.selected_source_idx == idx;
+                                    if ui
+                                        .selectable_label(selected, src.display_name())
+                                        .clicked()
+                                    {
+                                        self.selected_source_idx = idx;
+                                    }
+                                }
+                            }
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new("APPLICATIONS")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            for (idx, src) in st.screenshare.available_sources.iter().enumerate() {
+                                if matches!(src, CaptureSource::Window { .. }) {
+                                    let selected = self.selected_source_idx == idx;
+                                    if ui
+                                        .selectable_label(selected, src.display_name())
+                                        .clicked()
+                                    {
+                                        self.selected_source_idx = idx;
+                                    }
+                                }
+                            }
+                        });
+
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    // Resolution selector (480p / 720p / 1080p / 1440p / Source)
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Resolution")
+                                .strong()
+                                .color(theme::TEXT_NORMAL),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            for q in ScreenQuality::ALL.iter().rev() {
+                                let sel = st.settings.screen_quality == *q;
+                                if ui.selectable_label(sel, q.label()).clicked() {
+                                    st.settings.screen_quality = *q;
+                                }
+                            }
+                        });
+                    });
+
+                    // Frame Rate selector (15 / 30 / 60 FPS)
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Frame Rate")
+                                .strong()
+                                .color(theme::TEXT_NORMAL),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            for fps in ScreenFps::ALL.iter().rev() {
+                                let sel = st.settings.screen_fps == *fps;
+                                if ui.selectable_label(sel, fps.label()).clicked() {
+                                    st.settings.screen_fps = *fps;
+                                }
+                            }
+                        });
+                    });
+
+                    // Quality Preset selector
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Quality Mode")
+                                .strong()
+                                .color(theme::TEXT_NORMAL),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            for preset in ScreenPreset::ALL.iter().rev() {
+                                let sel = st.settings.screen_preset == *preset;
+                                if ui.selectable_label(sel, preset.label()).clicked() {
+                                    st.settings.screen_preset = *preset;
+                                }
+                            }
+                        });
+                    });
+
+                    // Encoder selector
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Encoder")
+                                .strong()
+                                .color(theme::TEXT_NORMAL),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            egui::ComboBox::from_id_salt("screen_encoder_combo")
+                                .selected_text(st.settings.screen_encoder.label())
+                                .show_ui(ui, |ui| {
+                                    for pref in VideoEncoderPref::ALL {
+                                        ui.selectable_value(
+                                            &mut st.settings.screen_encoder,
+                                            pref,
+                                            pref.label(),
+                                        );
+                                    }
+                                });
+                        });
+                    });
+
+                    // Live output preview summary
+                    if let Some(src) = st
+                        .screenshare
+                        .available_sources
+                        .get(self.selected_source_idx)
+                        .cloned()
+                    {
+                        let preview_cfg = ScreenShareConfig {
+                            source: src,
+                            quality: st.settings.screen_quality,
+                            fps: st.settings.screen_fps,
+                            preset: st.settings.screen_preset,
+                            encoder_pref: st.settings.screen_encoder,
+                            share_audio: st.settings.screen_share_audio,
+                        };
+                        let enc = screenshare_capture::select_encoder(
+                            preview_cfg.encoder_pref,
+                            &st.screenshare.detected_encoders,
+                        );
+                        let prof = screenshare_capture::EncodingProfile::compute(&preview_cfg, enc);
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Output: {}×{} @ {} FPS · {:.1} Mbps · {}",
+                                prof.width,
+                                prof.height,
+                                prof.fps,
+                                (prof.target_bitrate_kbps as f32) / 1000.0,
+                                prof.encoder.display_name()
+                            ))
+                            .small()
+                            .color(theme::TEXT_MUTED),
+                        );
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let is_live = st.screenshare.is_live();
+                            let btn_lbl = if is_live {
+                                "Apply Stream Settings"
+                            } else {
+                                "Go Live"
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(btn_lbl)
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(theme::BLURPLE),
+                                )
+                                .clicked()
+                            {
+                                start_cfg = Some(preview_cfg);
+                            }
+                            if is_live && ui.button("Stop Streaming").clicked() {
+                                do_stop_screenshare = true;
+                            }
+                        });
+                    }
+                });
+            self.show_screen_picker = open;
+            if do_refresh_sources {
+                let _ = self.screen_cmds.send(ScreenShareCmd::RefreshSources);
+            }
+            if do_stop_screenshare {
+                self.stop_screenshare(st);
+                self.show_screen_picker = false;
+            }
+            if let Some(cfg) = start_cfg {
+                self.start_or_update_screenshare(st, cfg);
+                self.show_screen_picker = false;
+            }
+        }
+
+        // Stream Viewer modal when watching another user's Go Live stream.
+        if st.screenshare.watching_stream_key.is_some() {
+            let mut open = true;
+            if let Some(img) = st.screenshare.watching_frame.take() {
+                if st.screenshare.watching_frame_seq != self.watch_tex_seq {
+                    self.watch_tex_seq = st.screenshare.watching_frame_seq;
+                    self.watch_tex = Some(ctx.load_texture(
+                        "watching_stream_frame",
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+            let streamer_name = st
+                .screenshare
+                .watching_streamer_id
+                .as_deref()
+                .and_then(|id| st.users.get(id))
+                .map(|u| u.display_name().to_string())
+                .unwrap_or_else(|| "Stream".into());
+            egui::Window::new(format!("Watching {streamer_name}"))
+                .open(&mut open)
+                .default_size([860.0, 520.0])
+                .resizable(true)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let (w, h) = st.screenshare.watching_resolution;
+                        let info = if w > 0 {
+                            format!("{w}×{h} · {:.0} FPS", st.screenshare.watching_fps)
+                        } else {
+                            format!("{:?}", st.screenshare.watching_status)
+                        };
+                        ui.label(egui::RichText::new(info).small().color(theme::TEXT_MUTED));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Stop Watching").clicked() {
+                                do_stop_watch = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    if let Some(tex) = &self.watch_tex {
+                        let avail = ui.available_size();
+                        let tex_sz = tex.size_vec2();
+                        let scale = (avail.x / tex_sz.x).min(avail.y / tex_sz.y).max(0.1);
+                        ui.centered_and_justified(|ui| {
+                            ui.image((tex.id(), tex_sz * scale));
+                        });
+                    } else {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                egui::RichText::new("Waiting for video keyframes…")
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        });
+                    }
+                });
+            if !open || do_stop_watch {
+                self.stop_watching_stream(st);
+            }
         }
     }
 }
@@ -5369,6 +6257,8 @@ fn draw_member_row(
     activity: Option<&str>,
     bot: bool,
     owner: bool,
+    boosting: bool,
+    decoration: Option<&str>,
 ) -> egui::Response {
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.0), egui::Sense::click());
@@ -5384,7 +6274,7 @@ fn draw_member_row(
     if offline && !resp.hovered() {
         child.set_opacity(0.35);
     }
-    media::draw_avatar(
+    let av = media::draw_avatar(
         &mut child,
         ctx,
         tex,
@@ -5395,6 +6285,9 @@ fn draw_member_row(
         32.0,
         (!offline).then_some(status),
     );
+    if let Some(deco) = decoration {
+        paint_decoration(&mut child, ctx, tex, images, cmds, av.rect, deco);
+    }
     child.add_space(10.0);
     child.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -5408,6 +6301,14 @@ fn draw_member_row(
                     .truncate()
                     .selectable(false),
             );
+            if boosting {
+                ui.label(
+                    egui::RichText::new(icons::ph::DIAMOND)
+                        .size(13.0)
+                        .color(theme::BOOST_PINK),
+                )
+                .on_hover_text("Server Booster");
+            }
             if owner {
                 ui.label(
                     egui::RichText::new(icons::ph::CROWN)
@@ -5480,11 +6381,18 @@ fn draw_profile_card(
         (Some(g), Some(m)) => g.member_roles(&m.role_ids),
         _ => Vec::new(),
     };
-    let banner = roles
-        .iter()
-        .find_map(|r| r.rgb())
-        .map(|[r, gg, b]| egui::Color32::from_rgb(r, gg, b))
+    let prof = st.profiles.get(uid);
+    let banner = prof
+        .and_then(|p| p.accent_color)
+        .map(|c| egui::Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8))
+        .or_else(|| {
+            roles
+                .iter()
+                .find_map(|r| r.rgb())
+                .map(|[r, gg, b]| egui::Color32::from_rgb(r, gg, b))
+        })
         .unwrap_or(theme::BLURPLE);
+    let banner_img = prof.and_then(|p| p.banner_url.as_deref());
     let status = st
         .presences
         .get(uid)
@@ -5501,8 +6409,9 @@ fn draw_profile_card(
         })
         .show(ui, |ui| {
             ui.set_width(300.0);
+            let banner_h = if banner_img.is_some() { 105.0 } else { 60.0 };
             let (banner_rect, _) =
-                ui.allocate_exact_size(egui::vec2(300.0, 60.0), egui::Sense::hover());
+                ui.allocate_exact_size(egui::vec2(300.0, banner_h), egui::Sense::hover());
             ui.painter().rect_filled(
                 banner_rect,
                 egui::CornerRadius {
@@ -5513,6 +6422,16 @@ fn draw_profile_card(
                 },
                 banner,
             );
+            if let Some(t) = banner_img.and_then(|u| tex.get_or_request(ctx, u, &st.images, cmds)) {
+                egui::Image::new((t, banner_rect.size()))
+                    .corner_radius(egui::CornerRadius {
+                        nw: 8,
+                        ne: 8,
+                        sw: 0,
+                        se: 0,
+                    })
+                    .paint_at(ui, banner_rect);
+            }
             egui::Frame::new()
                 .inner_margin(egui::Margin {
                     left: 16,
@@ -5522,17 +6441,52 @@ fn draw_profile_card(
                 })
                 .show(ui, |ui| {
                     ui.add_space(-34.0);
-                    let av = media::draw_avatar(
-                        ui,
-                        ctx,
-                        tex,
-                        &st.images,
-                        cmds,
-                        avatar.as_deref(),
-                        &display,
-                        80.0,
-                        Some(status),
-                    );
+                    let av = ui
+                        .horizontal(|ui| {
+                            let av = media::draw_avatar(
+                                ui,
+                                ctx,
+                                tex,
+                                &st.images,
+                                cmds,
+                                avatar.as_deref(),
+                                &display,
+                                80.0,
+                                Some(status),
+                            );
+                            if let Some(deco) = u.and_then(|u| u.decoration.as_deref()) {
+                                paint_decoration(ui, ctx, tex, &st.images, cmds, av.rect, deco);
+                            }
+                            // Badges (Nitro, booster, HypeSquad, ...) sit beside the avatar like Discord.
+                            if let Some(p) = prof {
+                                ui.add_space(8.0);
+                                ui.vertical(|ui| {
+                                    ui.add_space(42.0);
+                                    egui::Frame::new()
+                                        .fill(theme::BG_SIDEBAR)
+                                        .corner_radius(8)
+                                        .inner_margin(egui::Margin::symmetric(4, 2))
+                                        .show(ui, |ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 2.0;
+                                                for (desc, url) in &p.badges {
+                                                    if let Some(t) = tex
+                                                        .get_or_request(ctx, url, &st.images, cmds)
+                                                    {
+                                                        ui.add(egui::Image::new((
+                                                            t,
+                                                            egui::vec2(22.0, 22.0),
+                                                        )))
+                                                        .on_hover_text(desc);
+                                                    }
+                                                }
+                                            });
+                                        });
+                                });
+                            }
+                            av
+                        })
+                        .inner;
                     if av.on_hover_text("View avatar").clicked() {
                         if let Some(url) = &hires {
                             *lightbox = Some(Lightbox {
@@ -5561,8 +6515,85 @@ fn draw_profile_card(
                             }
                         });
                     }
+                    if let Some(p) = prof.filter(|p| !p.pronouns.is_empty()) {
+                        ui.label(
+                            egui::RichText::new(&p.pronouns)
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
                     if let Some(a) = st.activities.get(uid) {
                         ui.label(egui::RichText::new(a).color(theme::TEXT_MUTED));
+                    }
+                    if prof.is_some_and(|p| p.loading) {
+                        ui.spinner();
+                    }
+                    if let Some(p) = prof.filter(|p| !p.bio.is_empty()) {
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("ABOUT ME")
+                                .size(11.5)
+                                .strong()
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&p.bio).color(theme::TEXT_NORMAL))
+                                .wrap(),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("MEMBER SINCE")
+                            .size(11.5)
+                            .strong()
+                            .color(theme::TEXT_MUTED),
+                    );
+                    let created = uid
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|id| {
+                            chrono::DateTime::from_timestamp_millis(
+                                ((id >> 22) + 1_420_070_400_000) as i64,
+                            )
+                        })
+                        .map(|d| d.format("%b %-d, %Y").to_string());
+                    let joined = m
+                        .and_then(|m| m.joined_at.as_deref())
+                        .map(markdown::format_date_divider);
+                    ui.horizontal(|ui| {
+                        if let Some(c) = created {
+                            ui.label(
+                                egui::RichText::new(format!("{}  {c}", icons::ph::DISCORD_LOGO))
+                                    .color(theme::TEXT_NORMAL),
+                            )
+                            .on_hover_text("Discord");
+                        }
+                        if let (Some(j), Some(g)) = (joined, g) {
+                            ui.label(
+                                egui::RichText::new(format!("•  {j}")).color(theme::TEXT_NORMAL),
+                            )
+                            .on_hover_text(format!("Joined {}", g.name));
+                        }
+                    });
+                    if let Some(since) = m.and_then(|m| m.premium_since.as_deref()) {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}  Boosting since {}",
+                                icons::ph::DIAMOND,
+                                markdown::format_date_divider(since)
+                            ))
+                            .color(theme::BOOST_PINK),
+                        );
+                    }
+                    if let Some(since) = prof.and_then(|p| p.premium_since.as_deref()) {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}  Nitro since {}",
+                                icons::ph::SEAL_CHECK,
+                                markdown::format_date_divider(since)
+                            ))
+                            .color(theme::BLURPLE),
+                        );
                     }
                     if !roles.is_empty() {
                         ui.add_space(8.0);
@@ -5618,6 +6649,205 @@ fn draw_profile_card(
                     });
                 });
         });
+}
+
+/// Message author resolved against the live member cache.
+struct AuthorView {
+    name: String,
+    color: Option<[u8; 3]>,
+    avatar: Option<String>,
+    decoration: Option<String>,
+    /// Highest role icon: image URL or unicode emoji, with the role name.
+    role_icon: Option<(Option<String>, Option<String>, String)>,
+    boosting_since: Option<String>,
+    server_tag: Option<(String, Option<String>)>,
+}
+
+impl AuthorView {
+    fn new(st: &State, g: Option<&model::Guild>, mm: Option<&model::MemberInfo>, m: &Msg) -> Self {
+        let user = st.users.get(&m.author_id);
+        let name = mm
+            .and_then(|x| x.nick.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| m.author.clone());
+        let color = g
+            .zip(mm)
+            .and_then(|(g, x)| g.role_color_for(&x.role_ids))
+            .or(m.author_color);
+        let avatar = g
+            .zip(mm)
+            .and_then(|(g, x)| {
+                model::server_avatar_url_sized(
+                    &g.id,
+                    &m.author_id,
+                    x.guild_avatar_hash.as_deref(),
+                    64,
+                )
+            })
+            .or_else(|| m.display_avatar().map(str::to_owned));
+        let role_icon = g.zip(mm).and_then(|(g, x)| {
+            g.member_roles(&x.role_ids)
+                .into_iter()
+                .find(|r| r.icon.is_some() || r.unicode_emoji.is_some())
+                .map(|r| {
+                    (
+                        r.icon.as_deref().map(|i| model::role_icon_url(&r.id, i)),
+                        r.unicode_emoji.clone(),
+                        r.name.clone(),
+                    )
+                })
+        });
+        Self {
+            name,
+            color,
+            avatar,
+            decoration: user.and_then(|u| u.decoration.clone()),
+            role_icon,
+            boosting_since: mm.and_then(|x| x.premium_since.clone()),
+            server_tag: user.and_then(|u| u.server_tag.clone()),
+        }
+    }
+}
+
+/// Role icon, server tag and booster gem after a name, as Discord shows them.
+fn draw_name_badges(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    tex: &mut TextureCache,
+    images: &HashMap<String, model::ImgState>,
+    cmds: &mpsc::UnboundedSender<Cmd>,
+    a: &AuthorView,
+) {
+    if let Some((url, emoji, role)) = &a.role_icon {
+        match (
+            url.as_deref()
+                .and_then(|u| tex.get_or_request(ctx, u, images, cmds)),
+            emoji,
+        ) {
+            (Some(t), _) => {
+                ui.add(egui::Image::new((t, egui::vec2(18.0, 18.0))))
+                    .on_hover_text(role);
+            }
+            (None, Some(e)) => {
+                let u = emoji::twemoji_url(e);
+                if let Some(t) = tex.get_or_request(ctx, &u, images, cmds) {
+                    ui.add(egui::Image::new((t, egui::vec2(18.0, 18.0))))
+                        .on_hover_text(role);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some((tag, badge)) = &a.server_tag {
+        egui::Frame::new()
+            .fill(theme::BG_SELECTED)
+            .corner_radius(4)
+            .inner_margin(egui::Margin::symmetric(4, 1))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    if let Some(t) = badge
+                        .as_deref()
+                        .and_then(|u| tex.get_or_request(ctx, u, images, cmds))
+                    {
+                        ui.add(egui::Image::new((t, egui::vec2(12.0, 12.0))));
+                    }
+                    ui.label(
+                        egui::RichText::new(tag)
+                            .size(11.0)
+                            .strong()
+                            .color(theme::TEXT_NORMAL),
+                    );
+                });
+            })
+            .response
+            .on_hover_text("Server Tag");
+    }
+    if let Some(since) = &a.boosting_since {
+        ui.label(
+            egui::RichText::new(icons::ph::DIAMOND)
+                .size(14.0)
+                .color(theme::BOOST_PINK),
+        )
+        .on_hover_text(format!(
+            "Server boosting since {}",
+            markdown::format_date_divider(since)
+        ));
+    }
+}
+
+/// Avatar decoration drawn over an avatar (it extends ~20% past the avatar).
+fn paint_decoration(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    tex: &mut TextureCache,
+    images: &HashMap<String, model::ImgState>,
+    cmds: &mpsc::UnboundedSender<Cmd>,
+    avatar_rect: egui::Rect,
+    asset: &str,
+) {
+    if let Some(t) = tex.get_or_request(ctx, &model::decoration_url(asset), images, cmds) {
+        let r = egui::Rect::from_center_size(avatar_rect.center(), avatar_rect.size() * 1.2);
+        egui::Image::new((t, r.size())).paint_at(ui, r);
+    }
+}
+
+/// Composer text with picked mentions/channels (and @everyone/@here) drawn as blue mention pills.
+/// Focus a text box and put the caret at the end.
+fn focus_text_end(ctx: &egui::Context, r: &egui::Response, chars: usize) {
+    r.request_focus();
+    if let Some(mut state) = egui::TextEdit::load_state(ctx, r.id) {
+        let end = egui::text::CCursor::new(chars);
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+        state.store(ctx, r.id);
+    }
+}
+
+/// Discord's slowmode wording: "5 seconds", "1 minute", "2 hours".
+fn slowmode_label(secs: u32) -> String {
+    let (n, unit) = match secs {
+        s if s >= 3600 && s % 3600 == 0 => (s / 3600, "hour"),
+        s if s >= 60 && s % 60 == 0 => (s / 60, "minute"),
+        s => (s, "second"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+fn composer_job(text: &str, tags: &[String]) -> egui::text::LayoutJob {
+    let normal = egui::TextFormat {
+        font_id: egui::FontId::proportional(15.0),
+        color: theme::TEXT_NORMAL,
+        ..Default::default()
+    };
+    let pill = egui::TextFormat {
+        color: theme::MENTION_TEXT,
+        background: theme::MENTION_PILL_BG,
+        ..normal.clone()
+    };
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut all: Vec<&str> = tags.iter().map(String::as_str).collect();
+    all.extend(["@everyone", "@here"]);
+    all.sort_by_key(|t| std::cmp::Reverse(t.len()));
+    for tag in all {
+        let mut from = 0;
+        while let Some(i) = text[from..].find(tag) {
+            let (a, b) = (from + i, from + i + tag.len());
+            if !ranges.iter().any(|&(x, y)| a < y && b > x) {
+                ranges.push((a, b));
+            }
+            from = b;
+        }
+    }
+    ranges.sort();
+    let mut job = egui::text::LayoutJob::default();
+    let mut pos = 0;
+    for (a, b) in ranges {
+        job.append(&text[pos..a], 0.0, normal.clone());
+        job.append(&text[a..b], 0.0, pill.clone());
+        pos = b;
+    }
+    job.append(&text[pos..], 0.0, normal);
+    job
 }
 
 /// Profile card target: (guild, user id, anchor position).
@@ -5714,9 +6944,13 @@ struct Completion {
     insert: String,
     label: String,
     image: Option<String>,
-    /// (`@name` tag, user id) for mentions, resolved to `<@id>` on send.
+    /// (visible tag, wire form) resolved on send, e.g. (`@name`, `<@id>`).
     mention: Option<(String, String)>,
     section: &'static str,
+    /// Muted text on the right: username, server, or category.
+    detail: String,
+    /// Phosphor icon for rows without an image (channels).
+    icon: Option<&'static str>,
 }
 
 /// Completions for the token being typed at the end of the input.
@@ -5739,8 +6973,14 @@ fn completions(
                 insert: format!("@{name}"),
                 label: name.clone(),
                 image: st.users.get(&id).and_then(|u| u.avatar_url(64)),
-                mention: Some((format!("@{name}"), id)),
+                detail: st
+                    .users
+                    .get(&id)
+                    .map(|u| u.username.clone())
+                    .unwrap_or_default(),
+                mention: Some((format!("@{name}"), format!("<@{id}>"))),
                 section: "MEMBERS",
+                icon: None,
             })
             .collect();
     }
@@ -5758,11 +6998,13 @@ fn completions(
                 if e.name.to_lowercase().starts_with(&ql) && out.len() < 10 {
                     out.push(Completion {
                         from: start,
-                        insert: e.markdown_tag(),
+                        insert: format!(":{}:", e.name),
                         label: format!(":{}:", e.name),
                         image: Some(e.url(48)),
-                        mention: None,
+                        mention: Some((format!(":{}:", e.name), e.markdown_tag())),
                         section: "EMOJI MATCHING",
+                        detail: g.name.clone(),
+                        icon: None,
                     });
                 }
             }
@@ -5785,6 +7027,8 @@ fn completions(
                 image: Some(emoji::twemoji_url(e.as_str())),
                 mention: None,
                 section: "EMOJI MATCHING",
+                detail: String::new(),
+                icon: None,
             });
         }
         return out;
@@ -5797,18 +7041,20 @@ fn completions(
         let mut out: Vec<(bool, Completion)> = g
             .sections
             .iter()
-            .flat_map(|s| &s.channels)
-            .filter(|c| c.name.to_lowercase().contains(&ql))
-            .map(|c| {
+            .flat_map(|s| s.channels.iter().map(move |c| (s, c)))
+            .filter(|(_, c)| !c.archived && c.name.to_lowercase().contains(&ql))
+            .map(|(sec, c)| {
                 (
                     !c.name.to_lowercase().starts_with(&ql),
                     Completion {
                         from: start,
-                        insert: format!("<#{}>", c.id),
-                        label: format!("{}  {}", icons::channel_icon(c.kind), c.name),
+                        insert: format!("#{}", c.name),
+                        label: c.name.clone(),
                         image: None,
-                        mention: None,
-                        section: "TEXT CHANNELS",
+                        mention: Some((format!("#{}", c.name), format!("<#{}>", c.id))),
+                        section: "CHANNELS",
+                        detail: sec.name.clone().unwrap_or_default().to_uppercase(),
+                        icon: Some(icons::channel_icon(c.kind)),
                     },
                 )
             })
@@ -5897,9 +7143,13 @@ fn discord_icon() -> egui::IconData {
     }
 }
 
+/// Replace the visible tags picked in the composer (`@name`, `#channel`, `:emoji:`) with
+/// their wire form (`<@id>`, `<#id>`, `<:name:id>`). Longest tags first so `@al` never eats `@alice`.
 fn resolve_mentions(mut content: String, picked: &[(String, String)]) -> String {
-    for (tag, id) in picked {
-        content = content.replace(tag.as_str(), &format!("<@{id}>"));
+    let mut picked: Vec<&(String, String)> = picked.iter().collect();
+    picked.sort_by_key(|(tag, _)| std::cmp::Reverse(tag.len()));
+    for (tag, wire) in picked {
+        content = content.replace(tag.as_str(), wire);
     }
     content
 }
@@ -6289,9 +7539,12 @@ fn main() -> eframe::Result {
     let (gw_tx, gw_rx) = mpsc::unbounded_channel();
     let (voice_tx, voice_rx) = mpsc::unbounded_channel();
     let voice_tx_app = voice_tx.clone();
+    let (screen_tx, screen_rx) = mpsc::unbounded_channel();
+    let screen_tx_app = screen_tx.clone();
     let tok = load_token();
     let st2 = st.clone();
 
+    shortcut::set_process_app_id();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Discord (DCMod Native v2)")
@@ -6307,6 +7560,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
             theme::install_fonts(&ctx);
+            shortcut::ensure_start_menu();
             theme::apply_discord_theme(&ctx, initial_scale);
 
             match tok {
@@ -6315,7 +7569,7 @@ fn main() -> eframe::Result {
                         "app",
                         "no Discord token found in DCMOD_TOKEN or Credential Manager",
                     );
-                    st2.lock().unwrap().status =
+                    st2.lock().unwrap_or_else(std::sync::PoisonError::into_inner).status =
                         "No token. Set DCMOD_TOKEN or run rust\\set-token.ps1".into();
                 }
                 Some(t) => {
@@ -6333,7 +7587,12 @@ fn main() -> eframe::Result {
                                 ctx.clone(),
                                 voice_rx,
                             ));
-                            gateway::run_gateway(t, st2, ctx, gw_rx, voice_tx).await;
+                            tokio::spawn(screenshare::run_screenshare_manager(
+                                st2.clone(),
+                                ctx.clone(),
+                                screen_rx,
+                            ));
+                            gateway::run_gateway(t, st2, ctx, gw_rx, voice_tx, screen_tx).await;
                         });
                     });
                 }
@@ -6344,6 +7603,11 @@ fn main() -> eframe::Result {
                 cmds: cmd_tx,
                 gw_cmds: gw_tx,
                 voice_cmds: voice_tx_app,
+                screen_cmds: screen_tx_app,
+                show_screen_picker: false,
+                selected_source_idx: 0,
+                watch_tex: None,
+                watch_tex_seq: 0,
                 tex: TextureCache::new(),
                 guild: None,
                 channel: None,
@@ -6362,9 +7626,12 @@ fn main() -> eframe::Result {
                 scroll_to_bottom: false,
                 focus_input: false,
                 paste_was_down: false,
+                gif_btn_rect: None,
+                slowmode_until: HashMap::new(),
                 mention_sel: 0,
                 picked_mentions: Vec::new(),
                 folder_name_buf: HashMap::new(),
+                requested_members: HashSet::new(),
                 profile: None,
                 last_member_query: None,
                 gif_prefetched: false,
@@ -6392,6 +7659,8 @@ mod mention_tests {
                     global_name: None,
                     avatar_hash: None,
                     bot: false,
+                    decoration: None,
+                    server_tag: None,
                 },
             );
         }
@@ -6420,7 +7689,7 @@ mod mention_tests {
         assert!(ids(&st, "mail@al").is_empty());
         assert!(ids(&st, "@al done").is_empty());
         assert_eq!(
-            resolve_mentions("hey @alice ".into(), &[("@alice".into(), "1".into())]),
+            resolve_mentions("hey @alice ".into(), &[("@alice".into(), "<@1>".into())]),
             "hey <@1> "
         );
     }

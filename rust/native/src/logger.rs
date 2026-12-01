@@ -177,7 +177,7 @@ mod tests {
         for thread in threads {
             thread.join().unwrap();
         }
-        let guard = logger.lock().unwrap();
+        let guard = logger.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let text = fs::read_to_string(&path).unwrap();
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines.len(), 400);

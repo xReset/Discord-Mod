@@ -31,6 +31,11 @@ pub enum MediaAction {
         text: String,
         label: String,
     },
+    FetchReactors {
+        message_id: String,
+        emoji: String,
+        key: String,
+    },
     ToggleReaction {
         message_id: String,
         emoji: String,
@@ -47,6 +52,25 @@ pub struct TextureCache {
     order: Vec<String>,
     /// Animated textures: frames, per-frame delays (ms) and total loop length (ms).
     anims: HashMap<String, (Vec<egui::TextureHandle>, Vec<u32>, u32)>,
+    /// Bytes per resident entry and their total, for the GPU memory budget.
+    bytes: HashMap<String, usize>,
+    used_bytes: usize,
+    /// URLs uploaded this frame (their CPU pixels can be freed) and URLs evicted (must re-load).
+    pub uploaded: Vec<String>,
+    pub evicted: Vec<String>,
+    /// Pixel sizes of every image ever loaded; kept after eviction so layout never jumps.
+    sizes: HashMap<String, egui::Vec2>,
+    /// Frame each entry was last drawn; entries drawn this frame are never evicted.
+    last_used: HashMap<String, u64>,
+    pass: u64,
+}
+
+/// GPU texture budget. The OpenGL driver keeps a system-RAM shadow of each texture, so this
+/// bounds process memory too.
+const TEXTURE_BYTE_BUDGET: usize = 160 << 20;
+
+fn image_bytes(img: &egui::ColorImage) -> usize {
+    img.size[0] * img.size[1] * 4
 }
 
 impl TextureCache {
@@ -77,6 +101,8 @@ impl TextureCache {
         if pinned {
             self.pinned.insert(url.to_owned());
         }
+        self.pass = ctx.cumulative_pass_nr();
+        self.last_used.insert(url.to_owned(), self.pass);
         if let Some((frames, delays, total)) = self.anims.get(url) {
             let now_ms = (ctx.input(|i| i.time) * 1000.0) as u64 % u64::from((*total).max(1));
             let (mut acc, mut index) = (0u64, frames.len() - 1);
@@ -96,7 +122,10 @@ impl TextureCache {
             return Some(id);
         }
         if let Some(ImgState::Animated(frames)) = images.get(url) {
-            self.evict_for_new();
+            let size: usize = frames.iter().map(|(img, _)| image_bytes(img)).sum();
+            if !self.evict_for_new(size) {
+                return None;
+            }
             let handles: Vec<_> = frames
                 .iter()
                 .enumerate()
@@ -111,8 +140,12 @@ impl TextureCache {
             let delays: Vec<u32> = frames.iter().map(|(_, d)| *d).collect();
             let total = delays.iter().sum::<u32>().max(1);
             let id = handles[0].id();
+            self.sizes.insert(url.to_owned(), handles[0].size_vec2());
             self.anims.insert(url.to_owned(), (handles, delays, total));
             self.order.push(url.to_owned());
+            self.bytes.insert(url.to_owned(), size);
+            self.used_bytes += size;
+            self.uploaded.push(url.to_owned());
             ctx.request_repaint();
             return Some(id);
         }
@@ -123,13 +156,18 @@ impl TextureCache {
             return Some(id);
         }
         if let Some(ImgState::Ready(ci)) = images.get(url) {
-            let h = ctx.load_texture(url, ci.clone(), egui::TextureOptions::LINEAR);
-            let id = h.id();
-            if !self.evict_for_new() {
+            let size = image_bytes(ci);
+            if !self.evict_for_new(size) {
                 return None;
             }
+            let h = ctx.load_texture(url, ci.clone(), egui::TextureOptions::LINEAR);
+            let id = h.id();
+            self.sizes.insert(url.to_owned(), h.size_vec2());
             self.textures.insert(url.to_string(), h);
             self.order.push(url.to_string());
+            self.bytes.insert(url.to_owned(), size);
+            self.used_bytes += size;
+            self.uploaded.push(url.to_owned());
             return Some(id);
         }
         if self.requested.insert(url.to_string()) {
@@ -138,8 +176,9 @@ impl TextureCache {
         None
     }
 
-    /// Make room for one more entry; animated GIFs count once per 8 frames.
-    fn evict_for_new(&mut self) -> bool {
+    /// Make room for one more entry of `new_bytes`: at most 1024 entries (animated GIFs count
+    /// once per 8 frames) and `TEXTURE_BYTE_BUDGET` bytes. Least recently used goes first.
+    fn evict_for_new(&mut self, new_bytes: usize) -> bool {
         const TEXTURE_BUDGET: usize = 1024;
         loop {
             let used = self.textures.len()
@@ -148,10 +187,13 @@ impl TextureCache {
                     .values()
                     .map(|(f, _, _)| f.len().div_ceil(8))
                     .sum::<usize>();
-            if used < TEXTURE_BUDGET {
+            if used < TEXTURE_BUDGET && self.used_bytes + new_bytes <= TEXTURE_BYTE_BUDGET {
                 return true;
             }
-            let Some(index) = self.order.iter().position(|e| !self.pinned.contains(e)) else {
+            let pass = self.pass;
+            let Some(index) = self.order.iter().position(|e| {
+                !self.pinned.contains(e) && self.last_used.get(e) != Some(&pass)
+            }) else {
                 // Keep the bound even when every resident texture is pinned.
                 return false;
             };
@@ -159,6 +201,9 @@ impl TextureCache {
             self.textures.remove(&oldest);
             self.anims.remove(&oldest);
             self.requested.remove(&oldest);
+            self.last_used.remove(&oldest);
+            self.used_bytes -= self.bytes.remove(&oldest).unwrap_or(0);
+            self.evicted.push(oldest);
         }
     }
 
@@ -171,6 +216,7 @@ impl TextureCache {
             .get(url)
             .or_else(|| self.anims.get(url).map(|(f, _, _)| &f[0]))
             .map(|h| h.size_vec2())
+            .or_else(|| self.sizes.get(url).copied())
     }
 }
 
@@ -762,8 +808,7 @@ pub fn draw_stickers(
                 .and_then(|u| cache.get_or_request(ctx, &u, images, cmds))
             {
                 Some(t) => {
-                    ui.add(egui::Image::new((t, egui::vec2(160.0, 160.0))))
-                        .on_hover_text(&s.name);
+                    ui.add(egui::Image::new((t, egui::vec2(160.0, 160.0))));
                 }
                 None => {
                     ui.label(
@@ -915,6 +960,25 @@ pub fn draw_buttons(
     });
 }
 
+/// "A, B, C and 2 others reacted with :name:" as Discord words it.
+pub fn reactors_label(names: &[String], count: u32, emoji: &str) -> String {
+    let emoji = if emoji.chars().any(|c| c.is_ascii_alphanumeric()) {
+        format!(":{emoji}:")
+    } else {
+        emoji.to_owned()
+    };
+    let shown: Vec<&str> = names.iter().take(3).map(String::as_str).collect();
+    let others = (count as usize).saturating_sub(shown.len());
+    let who = match (shown.len(), others) {
+        (0, _) => format!("{count} people"),
+        (1, 0) => shown[0].to_owned(),
+        (n, 0) => format!("{} and {}", shown[..n - 1].join(", "), shown[n - 1]),
+        (_, 1) => format!("{} and 1 other", shown.join(", ")),
+        (_, o) => format!("{} and {o} others", shown.join(", ")),
+    };
+    format!("{who} reacted with {emoji}")
+}
+
 /// Render reaction pills + quick-react `+` button for a message.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_reactions(
@@ -925,6 +989,7 @@ pub fn draw_reactions(
     cmds: &mpsc::UnboundedSender<Cmd>,
     message_id: &str,
     reactions: &[Reaction],
+    reactors: &HashMap<String, Option<Vec<String>>>,
     actions: &mut Vec<MediaAction>,
 ) {
     ui.push_id(message_id, |ui| {
@@ -958,7 +1023,27 @@ pub fn draw_reactions(
                             theme::BG_SELECTED
                         },
                     ));
-                if ui.add(button).clicked() {
+                let mut resp = ui.add(button);
+                if resp.hovered() {
+                    // Discord-style "A, B and 3 others reacted with :x:" tooltip.
+                    let key = format!("{message_id}:{}:{}", reaction.api_key(), reaction.count);
+                    let label = match reactors.get(&key) {
+                        Some(Some(names)) => {
+                            reactors_label(names, reaction.count, &reaction.emoji_name)
+                        }
+                        Some(None) => "Loading…".to_owned(),
+                        None => {
+                            actions.push(MediaAction::FetchReactors {
+                                message_id: message_id.into(),
+                                emoji: reaction.api_key(),
+                                key,
+                            });
+                            "Loading…".to_owned()
+                        }
+                    };
+                    resp = resp.on_hover_text(label);
+                }
+                if resp.clicked() {
                     actions.push(MediaAction::ToggleReaction {
                         message_id: message_id.into(),
                         emoji: reaction.api_key(),
@@ -1049,10 +1134,11 @@ fn inline_image(
     bounds: egui::Vec2,
     actions: &mut Vec<MediaAction>,
 ) {
-    let texture = cache.get_or_request(ctx, url, images, cmds);
-    let size = cache
-        .image_size(url)
-        .or_else(|| dimensions.map(|(w, h)| egui::vec2(w as f32, h as f32)))
+    // Prefer the API's dimensions so the slot keeps one size before and after loading.
+    let size = dimensions
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .map(|(w, h)| egui::vec2(w as f32, h as f32))
+        .or_else(|| cache.image_size(url))
         .unwrap_or(egui::vec2(300.0, 200.0));
     let (w, h) = fit_dimensions(
         size.x,
@@ -1060,14 +1146,24 @@ fn inline_image(
         bounds.x.min(ui.available_width()).max(1.0),
         bounds.y,
     );
-    let response = if let Some(texture) = texture {
-        ui.add(
-            egui::Image::new((texture, egui::vec2(w, h)))
-                .corner_radius(6)
-                .sense(egui::Sense::click()),
-        )
+    // While the mouse is held (drag-selecting text), images must not take the pointer.
+    let sense = if ui.input(|i| i.pointer.primary_down()) {
+        egui::Sense::hover()
     } else {
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+        egui::Sense::click()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(w, h), sense);
+    // Only on-screen images take texture memory; off-screen ones thrashed the cache.
+    let texture = if ui.is_rect_visible(rect) {
+        cache.get_or_request(ctx, url, images, cmds)
+    } else {
+        None
+    };
+    if let Some(texture) = texture {
+        egui::Image::new((texture, rect.size()))
+            .corner_radius(6)
+            .paint_at(ui, rect);
+    } else {
         ui.painter().rect_filled(rect, 6.0, theme::BG_INPUT);
         let label = if matches!(images.get(url), Some(ImgState::Failed)) {
             "Image unavailable"
@@ -1081,8 +1177,7 @@ fn inline_image(
             egui::FontId::proportional(14.0),
             theme::TEXT_MUTED,
         );
-        response
-    };
+    }
     if response.clicked() {
         actions.push(MediaAction::OpenLightbox {
             url: url.into(),
@@ -1192,6 +1287,11 @@ mod tests {
         assert!(is_image_attachment(&a));
     }
 
+    /// Textures drawn in the current frame are never evicted, so tests advance the frame.
+    fn next_frame(ctx: &egui::Context) {
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+    }
+
     #[test]
     fn media_cache_evicts_oldest_and_deduplicates_requests() {
         let ctx = egui::Context::default();
@@ -1207,6 +1307,9 @@ mod tests {
         cache.get_or_request(&ctx, "missing", &images, &tx);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Image(url)) if url == "missing"));
         for n in 0..1025 {
+            if n == 1024 {
+                next_frame(&ctx);
+            }
             let url = n.to_string();
             images.insert(
                 url.clone(),
@@ -1238,6 +1341,7 @@ mod tests {
         for n in 0..1024 {
             cache.get_or_request(&ctx, &n.to_string(), &images, &tx);
         }
+        next_frame(&ctx);
         cache.get_or_request_pinned(&ctx, "0", &images, &tx, true);
         cache.get_or_request(&ctx, "1", &images, &tx);
         cache.get_or_request(&ctx, "1024", &images, &tx);
@@ -1249,6 +1353,7 @@ mod tests {
         assert!(!cache.textures.contains_key("3"));
         assert_eq!(cache.order.len(), 1024);
         for n in 1026..2050 {
+            next_frame(&ctx);
             cache.get_or_request(&ctx, &n.to_string(), &images, &tx);
         }
         assert!(cache.textures.contains_key("0"));

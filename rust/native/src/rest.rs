@@ -98,8 +98,8 @@ fn merge_messages(existing: &mut Vec<Msg>, incoming: Vec<Msg>, older: bool) {
 
 fn decode_image(bytes: &[u8], downscale: bool) -> Result<egui::ColorImage, String> {
     let mut image = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
-    if downscale && (image.width() > 1600 || image.height() > 1600) {
-        image = image.thumbnail(1600, 1600);
+    if downscale && (image.width() > 1280 || image.height() > 1280) {
+        image = image.thumbnail(1280, 1280);
     }
     let rgba = image.to_rgba8();
     Ok(egui::ColorImage::from_rgba_unmultiplied(
@@ -109,7 +109,9 @@ fn decode_image(bytes: &[u8], downscale: bool) -> Result<egui::ColorImage, Strin
 }
 
 const MAX_ANIM_FRAMES: usize = 200;
-const MAX_ANIM_SIDE: u32 = 480;
+const MAX_ANIM_SIDE: u32 = 320;
+/// Decoded bytes allowed per animation; longer GIFs drop every other frame until they fit.
+const MAX_ANIM_BYTES: usize = 24 << 20;
 
 /// Decode every frame of an animated GIF/WebP. Returns None for still images.
 fn decode_animation(bytes: &[u8]) -> Option<Vec<(egui::ColorImage, u32)>> {
@@ -138,27 +140,41 @@ fn decode_animation(bytes: &[u8]) -> Option<Vec<(egui::ColorImage, u32)>> {
     if frames.len() < 2 {
         return None;
     }
-    Some(
-        frames
-            .into_iter()
-            .map(|frame| {
-                let (num, den) = frame.delay().numer_denom_ms();
-                // Browsers clamp tiny GIF delays to 100 ms; match that.
-                let ms = if den == 0 { 100 } else { num / den };
-                let ms = if ms < 20 { 100 } else { ms };
-                let mut buf = image::DynamicImage::ImageRgba8(frame.into_buffer());
-                if buf.width() > MAX_ANIM_SIDE || buf.height() > MAX_ANIM_SIDE {
-                    buf = buf.thumbnail(MAX_ANIM_SIDE, MAX_ANIM_SIDE);
-                }
-                let rgba = buf.to_rgba8();
-                let img = egui::ColorImage::from_rgba_unmultiplied(
-                    [rgba.width() as usize, rgba.height() as usize],
-                    &rgba,
-                );
-                (img, ms)
-            })
-            .collect(),
-    )
+    let mut out: Vec<(egui::ColorImage, u32)> = frames
+        .into_iter()
+        .map(|frame| {
+            let (num, den) = frame.delay().numer_denom_ms();
+            // Browsers clamp tiny GIF delays to 100 ms; match that.
+            let ms = if den == 0 { 100 } else { num / den };
+            let ms = if ms < 20 { 100 } else { ms };
+            let mut buf = image::DynamicImage::ImageRgba8(frame.into_buffer());
+            if buf.width() > MAX_ANIM_SIDE || buf.height() > MAX_ANIM_SIDE {
+                buf = buf.thumbnail(MAX_ANIM_SIDE, MAX_ANIM_SIDE);
+            }
+            let rgba = buf.to_rgba8();
+            let img = egui::ColorImage::from_rgba_unmultiplied(
+                [rgba.width() as usize, rgba.height() as usize],
+                &rgba,
+            );
+            (img, ms)
+        })
+        .collect();
+    let total = |f: &[(egui::ColorImage, u32)]| {
+        f.iter()
+            .map(|(i, _)| i.size[0] * i.size[1] * 4)
+            .sum::<usize>()
+    };
+    while out.len() > 2 && total(&out) > MAX_ANIM_BYTES {
+        // Merge frame pairs: keep the first, add the second's delay so timing is preserved.
+        let mut merged = Vec::with_capacity(out.len() / 2 + 1);
+        let mut it = out.into_iter();
+        while let Some((img, d)) = it.next() {
+            let extra = it.next().map_or(0, |(_, d2)| d2);
+            merged.push((img, d + extra));
+        }
+        out = merged;
+    }
+    Some(out)
 }
 
 /// Decode to an animated state when possible, otherwise a still image.
@@ -357,7 +373,7 @@ pub async fn run_rest(
                     _ => unreachable!(),
                 };
                 {
-                    let mut guard = st.lock().unwrap();
+                    let mut guard = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if force_retry {
                         guard.images.remove(&url);
                     } else if guard.images.contains_key(&url) {
@@ -378,7 +394,7 @@ pub async fn run_rest(
                             ImgState::Failed
                         }
                     };
-                    cache_image(&mut st.lock().unwrap(), url, image);
+                    cache_image(&mut st.lock().unwrap_or_else(std::sync::PoisonError::into_inner), url, image);
                     ctx.request_repaint();
                 });
                 continue;
@@ -409,7 +425,7 @@ pub async fn run_rest(
                         // Show our message now; the gateway echo is deduplicated by id.
                         if let Ok(msg) = resp.json::<Value>().await {
                             crate::gateway::handle_dispatch(
-                                &mut st.lock().unwrap(),
+                                &mut st.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
                                 "MESSAGE_CREATE",
                                 &msg,
                             );
@@ -421,7 +437,7 @@ pub async fn run_rest(
                         Ok(()) => logger::info("rest", format!("sent message to {channel_id}")),
                         Err(e) => {
                             logger::warn("rest", &e);
-                            st.lock().unwrap().status = format!("Send failed: {e}");
+                            st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).status = format!("Send failed: {e}");
                         }
                     }
                     ctx.request_repaint();
@@ -443,7 +459,7 @@ pub async fn run_rest(
                         copy_rgba_image(image.width() as usize, image.height() as usize, &image)
                     }
                     .await;
-                    st.lock().unwrap().set_toast(match &result {
+                    st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_toast(match &result {
                         Ok(()) => format!("Copied {label}"),
                         Err(e) => {
                             logger::warn("clipboard", format!("copy image failed ({url}): {e}"));
@@ -465,7 +481,7 @@ pub async fn run_rest(
                         _ => unreachable!(),
                     };
                     if before.is_some() {
-                        st.lock().unwrap().loading_older.insert(channel.clone());
+                        st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).loading_older.insert(channel.clone());
                         ctx.request_repaint();
                     }
                     let path = if pins {
@@ -486,7 +502,7 @@ pub async fn run_rest(
                             .await
                     }
                     .await;
-                    let mut state = st.lock().unwrap();
+                    let mut state = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if before.is_some() {
                         state.loading_older.remove(&channel);
                     }
@@ -529,7 +545,7 @@ pub async fn run_rest(
                     channel_id,
                     message_id,
                 } => {
-                    st.lock().unwrap().own_deletes.insert(message_id.clone());
+                    st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).own_deletes.insert(message_id.clone());
                     let result = request(
                         &http,
                         &token,
@@ -540,7 +556,7 @@ pub async fn run_rest(
                     .await
                     .and_then(|r| r.error_for_status());
                     if result.is_err() {
-                        st.lock().unwrap().own_deletes.remove(&message_id);
+                        st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).own_deletes.remove(&message_id);
                     }
                     result.map_err(|e| e.to_string())?;
                 }
@@ -565,8 +581,33 @@ pub async fn run_rest(
                         .map_err(|e| e.to_string())?;
                     logger::info("guilds", format!("synced {} rail entries to Discord", folders.len()));
                 }
+                Cmd::FetchProfile { user_id, guild_id } => {
+                    st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).profiles.entry(user_id.clone()).or_default().loading = true;
+                    let mut path = format!("/users/{user_id}/profile?with_mutual_guilds=false&with_mutual_friends=false");
+                    if let Some(g) = &guild_id {
+                        path.push_str(&format!("&guild_id={g}"));
+                    }
+                    let fetched = async {
+                        request(&http, &token, Method::GET, &path)
+                            .send()
+                            .await?
+                            .error_for_status()?
+                            .json::<Value>()
+                            .await
+                    }
+                    .await;
+                    let mut state = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let v = match fetched {
+                        Ok(v) => v,
+                        Err(e) => {
+                            state.profiles.entry(user_id).or_default().loading = false;
+                            return Err(format!("profile: {e}"));
+                        }
+                    };
+                    crate::gateway::apply_profile(&mut state, &user_id, guild_id.as_deref(), &v);
+                }
                 Cmd::LoadForum(forum_id) => {
-                    st.lock().unwrap().forums.entry(forum_id.clone()).or_default().loading = true;
+                    st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).forums.entry(forum_id.clone()).or_default().loading = true;
                     let path = format!(
                         "/channels/{forum_id}/threads/search?archived=false&sort_by=last_message_time&sort_order=desc&limit=25"
                     );
@@ -579,7 +620,7 @@ pub async fn run_rest(
                             .await
                     }
                     .await;
-                    let mut state = st.lock().unwrap();
+                    let mut state = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     match fetched {
                         Ok(v) => {
                             let gid = state
@@ -626,7 +667,47 @@ pub async fn run_rest(
                     .map_err(|e| e.to_string())?
                     .error_for_status()
                     .map_err(|e| e.to_string())?;
-                    st.lock().unwrap().dms.retain(|dm| dm.id != channel);
+                    st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).dms.retain(|dm| dm.id != channel);
+                }
+                Cmd::FetchReactors {
+                    channel_id,
+                    message_id,
+                    emoji,
+                    key,
+                } => {
+                    let users: serde_json::Value = request(
+                        &http,
+                        &token,
+                        Method::GET,
+                        &format!(
+                            "/channels/{channel_id}/messages/{message_id}/reactions/{}?limit=100",
+                            urlencoding::encode(&emoji)
+                        ),
+                    )
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .error_for_status()
+                    .map_err(|e| e.to_string())?
+                    .json()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    let names: Vec<String> = users
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|u| {
+                            u["global_name"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| u["username"].as_str())
+                                .map(str::to_owned)
+                        })
+                        .collect();
+                    st.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .reactors
+                        .insert(key, Some(names));
                 }
                 Cmd::ToggleReaction {
                     channel_id,
@@ -706,12 +787,12 @@ pub async fn run_rest(
                     if let Some(b64) = body["settings"].as_str() {
                         let (gifs, raw) = frecency::decode_favorite_gifs(b64)?;
                         logger::info("gifs", format!("loaded {} favorited GIFs from Discord", gifs.len()));
-                        let mut s = st.lock().unwrap();
+                        let mut s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         s.favorite_gifs = gifs;
                         s.frecency_proto_raw = Some(raw);
                         s.frecency_loaded = true;
                     } else {
-                        st.lock().unwrap().frecency_loaded = true;
+                        st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).frecency_loaded = true;
                     }
                 }
                 Cmd::SaveFrecency {
@@ -731,7 +812,7 @@ pub async fn run_rest(
                         .map_err(|e| e.to_string())?;
                     if let Some(b64) = resp["settings"].as_str() {
                         if let Ok((gifs, raw)) = frecency::decode_favorite_gifs(b64) {
-                            let mut s = st.lock().unwrap();
+                            let mut s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                             s.favorite_gifs = gifs;
                             s.frecency_proto_raw = Some(raw);
                         }
@@ -739,7 +820,7 @@ pub async fn run_rest(
                     logger::info("gifs", format!("synced {} favorited GIFs to Discord", favorites.len()));
                 }
                 Cmd::SearchGifs(query) => {
-                    st.lock().unwrap().gif_loading = true;
+                    st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).gif_loading = true;
                     ctx.request_repaint();
                     let path = format!(
                         "/gifs/search?q={}&media_format=gif&provider=tenor&locale=en-US&limit=24",
@@ -754,7 +835,7 @@ pub async fn run_rest(
                         .json::<Vec<Value>>()
                         .await
                         .map_err(|e| e.to_string());
-                    let mut s = st.lock().unwrap();
+                    let mut s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     s.gif_loading = false;
                     match res {
                         Ok(vals) => s.gif_results = parse_gif_items(&vals),
@@ -765,7 +846,7 @@ pub async fn run_rest(
                     }
                 }
                 Cmd::TrendingGifs => {
-                    st.lock().unwrap().gif_loading = true;
+                    st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).gif_loading = true;
                     ctx.request_repaint();
                     let path = "/gifs/trending-gifs?media_format=gif&provider=tenor&locale=en-US&limit=24";
                     let res = request(&http, &token, Method::GET, path)
@@ -777,7 +858,7 @@ pub async fn run_rest(
                         .json::<Vec<Value>>()
                         .await
                         .map_err(|e| e.to_string());
-                    let mut s = st.lock().unwrap();
+                    let mut s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     s.gif_loading = false;
                     match res {
                         Ok(vals) => s.gif_results = parse_gif_items(&vals),
@@ -799,7 +880,7 @@ pub async fn run_rest(
                         .map_err(|e| e.to_string())?;
                     let mut updated = 0usize;
                     let mut total_with_icon = 0usize;
-                    let mut s = st.lock().unwrap();
+                    let mut s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     for gv in &guilds {
                         let Some(id) = gv["id"].as_str() else {
                             continue;
@@ -833,7 +914,7 @@ pub async fn run_rest(
         .await;
                 if let Err(error) = result {
                     logger::warn("rest", &error);
-                    st.lock().unwrap().status = format!("REST: {error}");
+                    st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).status = format!("REST: {error}");
                 }
                 ctx.request_repaint();
             }
@@ -1005,7 +1086,7 @@ mod tests {
         image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
         assert_eq!(
             decode_image(bytes.get_ref(), true).unwrap().size,
-            [1600, 50]
+            [1280, 40]
         );
         assert_eq!(
             decode_image(bytes.get_ref(), false).unwrap().size,

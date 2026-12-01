@@ -36,7 +36,7 @@ pub async fn run_voice_manager(
 ) {
     let mixer = Arc::new(Mutex::new(PlaybackMixer::default()));
     let (init_gain, init_vol, init_vad, mut active_in_dev, mut active_out_dev) = {
-        let mut s = st.lock().unwrap();
+        let mut s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (ins, outs) = list_audio_devices();
         s.voice.input_devices = ins;
         s.voice.output_devices = outs;
@@ -62,19 +62,19 @@ pub async fn run_voice_manager(
         match cmd {
             VoiceCmd::RefreshDevices => {
                 let (ins, outs) = list_audio_devices();
-                let mut s = st.lock().unwrap();
+                let mut s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 s.voice.input_devices = ins;
                 s.voice.output_devices = outs;
                 ctx.request_repaint();
             }
             VoiceCmd::SetMute(muted) => {
                 control.muted.store(muted, Ordering::Relaxed);
-                st.lock().unwrap().voice.self_mute = muted;
+                st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).voice.self_mute = muted;
                 ctx.request_repaint();
             }
             VoiceCmd::SetDeaf(deafened) => {
                 control.deafened.store(deafened, Ordering::Relaxed);
-                let mut s = st.lock().unwrap();
+                let mut s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 s.voice.self_deaf = deafened;
                 if deafened {
                     s.voice.self_mute = true;
@@ -84,12 +84,12 @@ pub async fn run_voice_manager(
             }
             VoiceCmd::SetUserVolume { user_id, volume } => {
                 if let Ok(uid) = user_id.parse::<u64>() {
-                    mixer.lock().unwrap().set_user_volume(uid, volume);
+                    mixer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_user_volume(uid, volume);
                 }
             }
             VoiceCmd::SetUserLocalMute { user_id, muted } => {
                 if let Ok(uid) = user_id.parse::<u64>() {
-                    mixer.lock().unwrap().set_user_muted(uid, muted);
+                    mixer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_user_muted(uid, muted);
                 }
             }
             VoiceCmd::SetAudioConfig {
@@ -126,7 +126,7 @@ pub async fn run_voice_manager(
                 }
                 active_info = None;
                 logger::info("voice", "disconnected from voice channel");
-                let mut s = st.lock().unwrap();
+                let mut s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 s.voice.status = VoiceConnectionStatus::Disconnected;
                 s.voice.dave_active = false;
                 s.voice.dave_privacy_code = None;
@@ -206,7 +206,7 @@ async fn run_voice_session(
     let err = run_voice_session_inner(info, st.clone(), ctx.clone(), control, mixer).await;
     if let Err(msg) = err {
         logger::error("voice", &msg);
-        let mut s = st.lock().unwrap();
+        let mut s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Only overwrite status if we weren't intentionally disconnected.
         if s.voice.connected_channel_id.is_some() {
             s.voice.status = VoiceConnectionStatus::Error(msg.clone());
@@ -226,7 +226,7 @@ async fn run_voice_session_inner(
     mixer: Arc<Mutex<PlaybackMixer>>,
 ) -> Result<(), String> {
     {
-        let mut s = st.lock().unwrap();
+        let mut s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         s.voice.status = VoiceConnectionStatus::Connecting;
         s.voice.dave_active = false;
         s.voice.dave_privacy_code = None;
@@ -275,7 +275,7 @@ async fn run_voice_session_inner(
 
     // Start native WASAPI audio engine (mic capture + speaker playback).
     let (in_dev, out_dev) = {
-        let s = st.lock().unwrap();
+        let s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         (
             s.settings.voice_input_device.clone(),
             s.settings.voice_output_device.clone(),
@@ -289,10 +289,10 @@ async fn run_voice_session_inner(
         cap_tx,
     );
     if let Some(warn) = &audio_engine.input_warning {
-        st.lock().unwrap().set_toast(warn.clone());
+        st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_toast(warn.clone());
     }
     if let Some(warn) = &audio_engine.output_warning {
-        st.lock().unwrap().set_toast(warn.clone());
+        st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_toast(warn.clone());
     }
 
     let mut udp_socket: Option<Arc<UdpSocket>> = None;
@@ -322,7 +322,7 @@ async fn run_voice_session_inner(
         tokio::select! {
             _ = meter_tick.tick() => {
                 let lvl = control.input_level();
-                let mut s = st.lock().unwrap();
+                let mut s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if (s.voice.input_level - lvl).abs() > 0.015 {
                     s.voice.input_level = lvl;
                     ctx.request_repaint();
@@ -347,7 +347,7 @@ async fn run_voice_session_inner(
                 let Some(sock) = &udp_socket else {
                     continue;
                 };
-                let ready_to_send = media.lock().unwrap().cipher.is_some();
+                let ready_to_send = media.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cipher.is_some();
                 if !ready_to_send {
                     continue;
                 }
@@ -355,12 +355,12 @@ async fn run_voice_session_inner(
                 if frame.voice_active {
                     if !speaking_sent {
                         speaking_sent = true;
-                        let ssrc = media.lock().unwrap().own_ssrc;
+                        let ssrc = media.lock().unwrap_or_else(std::sync::PoisonError::into_inner).own_ssrc;
                         let spk = json!({"op": 5, "d": {"speaking": 1, "delay": 0, "ssrc": ssrc}});
                         let _ = ws.send(WsMsg::Text(spk.to_string().into())).await;
                     }
                     silence_frames_remaining = 5;
-                    st.lock().unwrap().voice.speaking_users.insert(info.user_id.clone(), Instant::now());
+                    st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).voice.speaking_users.insert(info.user_id.clone(), Instant::now());
 
                     if let Ok(len) = encoder.encode(&frame.pcm, FRAME_SAMPLES_PER_CH, &mut opus_buf) {
                         if let Some(pkt) = build_outbound_packet(
@@ -392,7 +392,7 @@ async fn run_voice_session_inner(
                     }
                     if silence_frames_remaining == 0 && speaking_sent {
                         speaking_sent = false;
-                        let ssrc = media.lock().unwrap().own_ssrc;
+                        let ssrc = media.lock().unwrap_or_else(std::sync::PoisonError::into_inner).own_ssrc;
                         let spk = json!({"op": 5, "d": {"speaking": 0, "delay": 0, "ssrc": ssrc}});
                         let _ = ws.send(WsMsg::Text(spk.to_string().into())).await;
                     }
@@ -435,7 +435,7 @@ async fn run_voice_session_inner(
                                 let ack_t = d["t"].as_u64().or_else(|| d.as_u64());
                                 if let (Some(t), Some((sent_t, at))) = (ack_t, last_ping_sent) {
                                     if t == sent_t {
-                                        st.lock().unwrap().voice.ping_ms = Some(at.elapsed().as_millis() as u32);
+                                        st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).voice.ping_ms = Some(at.elapsed().as_millis() as u32);
                                         ctx.request_repaint();
                                     }
                                 }
@@ -454,7 +454,7 @@ async fn run_voice_session_inner(
                                 let mode = EncryptionMode::negotiate(&modes)
                                     .ok_or_else(|| format!("No supported AEAD voice mode in {modes:?}"))?;
 
-                                media.lock().unwrap().own_ssrc = ssrc;
+                                media.lock().unwrap_or_else(std::sync::PoisonError::into_inner).own_ssrc = ssrc;
                                 let sock = UdpSocket::bind("0.0.0.0:0")
                                     .await
                                     .map_err(|e| format!("UDP bind failed: {e}"))?;
@@ -519,7 +519,7 @@ async fn run_voice_session_inner(
                                 let dave_ver = d["dave_protocol_version"].as_u64().unwrap_or(0) as u16;
 
                                 let kp_to_send = {
-                                    let mut m = media.lock().unwrap();
+                                    let mut m = media.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                                     m.cipher = Some(VoiceCipher::new(mode, &key));
                                     m.dave_protocol_version = dave_ver;
                                     if let Some(nz) = NonZeroU16::new(dave_ver) {
@@ -541,7 +541,7 @@ async fn run_voice_session_inner(
                                     send_dave_binary(&mut ws, 26, &kp).await?;
                                 }
                                 {
-                                    let mut s = st.lock().unwrap();
+                                    let mut s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                                     s.voice.status = VoiceConnectionStatus::Connected;
                                     s.voice.dave_active = dave_ver > 0;
                                 }
@@ -557,10 +557,10 @@ async fn run_voice_session_inner(
                                     (d["user_id"].as_str(), d["ssrc"].as_u64().map(|n| n as u32))
                                 {
                                     if let Ok(uid_u64) = uid_str.parse::<u64>() {
-                                        let mut m = media.lock().unwrap();
+                                        let mut m = media.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                                         m.ssrc_to_user.insert(ssrc, uid_u64);
                                         m.recognized_users.insert(uid_u64);
-                                        mixer.lock().unwrap().set_ssrc_user(ssrc, uid_u64);
+                                        mixer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_ssrc_user(ssrc, uid_u64);
                                     }
                                     let speaking_bits = d["speaking"].as_u64().unwrap_or(0);
                                     if speaking_bits != 0 {
@@ -575,7 +575,7 @@ async fn run_voice_session_inner(
                             }
                             // Op 11: Clients Connect -> track recognized user IDs for DAVE MLS
                             11 => {
-                                let mut m = media.lock().unwrap();
+                                let mut m = media.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                                 for u in d["user_ids"].as_array().into_iter().flatten() {
                                     if let Some(uid) = u.as_str().and_then(|s| s.parse::<u64>().ok()) {
                                         m.recognized_users.insert(uid);
@@ -585,7 +585,7 @@ async fn run_voice_session_inner(
                             // Op 13: Client Disconnect -> remove user from recognized set + mixer
                             13 => {
                                 if let Some(uid) = d["user_id"].as_str().and_then(|s| s.parse::<u64>().ok()) {
-                                    let mut m = media.lock().unwrap();
+                                    let mut m = media.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                                     m.recognized_users.remove(&uid);
                                     let drop_ssrcs: Vec<u32> = m
                                         .ssrc_to_user
@@ -594,7 +594,7 @@ async fn run_voice_session_inner(
                                         .collect();
                                     for ssrc in drop_ssrcs {
                                         m.ssrc_to_user.remove(&ssrc);
-                                        mixer.lock().unwrap().remove(ssrc);
+                                        mixer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(ssrc);
                                     }
                                 }
                             }
@@ -603,7 +603,7 @@ async fn run_voice_session_inner(
                                 let tid = d["transition_id"].as_u64().unwrap_or(0) as u16;
                                 let ver = d["protocol_version"].as_u64().unwrap_or(0) as u16;
                                 {
-                                    let mut m = media.lock().unwrap();
+                                    let mut m = media.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                                     m.dave_protocol_version = ver;
                                     if let Some(dave) = &mut m.dave {
                                         let _ = dave.prepare_transition(tid, ver);
@@ -621,7 +621,7 @@ async fn run_voice_session_inner(
                             22 => {
                                 let tid = d["transition_id"].as_u64().unwrap_or(0) as u16;
                                 {
-                                    let mut m = media.lock().unwrap();
+                                    let mut m = media.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                                     if let Some(dave) = &mut m.dave {
                                         let _ = dave.execute_transition(tid);
                                     }
@@ -634,7 +634,7 @@ async fn run_voice_session_inner(
                                 let ver = d["protocol_version"].as_u64().unwrap_or(1) as u16;
                                 if epoch == 1 {
                                     let kp = {
-                                        let mut m = media.lock().unwrap();
+                                        let mut m = media.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                                         m.dave_protocol_version = ver;
                                         let uid = m.own_user_id;
                                         let cid = m.channel_id;
@@ -702,7 +702,7 @@ where
         // Op 25: External Sender Package
         25 => {
             let kp = {
-                let mut m = media.lock().unwrap();
+                let mut m = media.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if m.dave.is_none() {
                     if let Some(nz) = NonZeroU16::new(DAVE_PROTOCOL_VERSION) {
                         m.dave = DaveSession::new(nz, m.own_user_id, m.channel_id, None).ok();
@@ -739,7 +739,7 @@ where
             };
             let proposals = &body[1..];
             let commit_welcome = {
-                let mut m = media.lock().unwrap();
+                let mut m = media.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let recognized = m.recognized_vec();
                 m.dave
                     .as_mut()
@@ -765,7 +765,7 @@ where
             let tid = u16::from_be_bytes([body[0], body[1]]);
             let commit = &body[2..];
             let (ok_prepare, reinit_kp) = {
-                let mut m = media.lock().unwrap();
+                let mut m = media.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let ver = m.dave_protocol_version.max(1);
                 let uid = m.own_user_id;
                 let cid = m.channel_id;
@@ -806,7 +806,7 @@ where
             let tid = u16::from_be_bytes([body[0], body[1]]);
             let welcome = &body[2..];
             let (joined, reinit_kp) = {
-                let mut m = media.lock().unwrap();
+                let mut m = media.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let ver = m.dave_protocol_version.max(1);
                 let uid = m.own_user_id;
                 let cid = m.channel_id;
@@ -885,7 +885,7 @@ fn update_dave_ui_status(
     ctx: &egui::Context,
 ) {
     let (active, code) = {
-        let m = media.lock().unwrap();
+        let m = media.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match &m.dave {
             Some(d) => (
                 d.is_ready() || d.can_encrypt(),
@@ -894,7 +894,7 @@ fn update_dave_ui_status(
             None => (false, None),
         }
     };
-    let mut s = st.lock().unwrap();
+    let mut s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     s.voice.dave_active = active;
     s.voice.dave_privacy_code = code;
     ctx.request_repaint();
@@ -907,7 +907,7 @@ fn build_outbound_packet(
     timestamp: u32,
     nonce_counter: u32,
 ) -> Option<Vec<u8>> {
-    let mut m = media.lock().unwrap();
+    let mut m = media.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ssrc = m.own_ssrc;
     let payload_owned: Vec<u8> = if let Some(dave) = &mut m.dave {
         if dave.can_encrypt() && opus_frame != OPUS_SILENCE_PACKET {
@@ -941,7 +941,7 @@ async fn udp_receive_loop(
     while let Ok(n) = sock.recv(&mut buf).await {
         let packet = &buf[..n];
         let (ssrc, user_id, opus_bytes) = {
-            let mut m = media.lock().unwrap();
+            let mut m = media.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(cipher) = &m.cipher else {
                 continue;
             };
@@ -987,9 +987,9 @@ async fn udp_receive_loop(
         {
             let sample_count = frames_decoded * DISCORD_CHANNELS;
             if sample_count > 0 && sample_count <= pcm_out.len() {
-                mixer.lock().unwrap().push(ssrc, &pcm_out[..sample_count]);
+                mixer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(ssrc, &pcm_out[..sample_count]);
                 if let Some(uid) = user_id {
-                    let mut s = st.lock().unwrap();
+                    let mut s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     s.voice
                         .speaking_users
                         .insert(uid.to_string(), Instant::now());

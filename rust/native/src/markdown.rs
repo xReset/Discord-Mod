@@ -312,14 +312,18 @@ fn span_format(span: &MdSpan, base: egui::Color32, size: f32) -> egui::TextForma
             format.background = egui::Color32::from_rgb(30, 31, 34);
         }
         MdSpan::Mention { color, is_me, .. } => {
-            format.color = color.map_or(egui::Color32::from_rgb(201, 205, 251), |[r, g, b]| {
-                egui::Color32::from_rgb(r, g, b)
-            });
-            format.background = if *is_me {
-                egui::Color32::from_rgb(80, 65, 30)
-            } else {
-                egui::Color32::from_rgb(55, 57, 90)
-            };
+            // Discord: blurple pill for users/channels; role mentions use the role color.
+            let _ = is_me;
+            match *color {
+                Some([r, g, b]) => {
+                    format.color = egui::Color32::from_rgb(r, g, b);
+                    format.background = egui::Color32::from_rgba_unmultiplied(r, g, b, 38);
+                }
+                None => {
+                    format.color = crate::theme::MENTION_TEXT;
+                    format.background = crate::theme::MENTION_PILL_BG;
+                }
+            }
         }
         MdSpan::Link { .. } => {
             format.color = egui::Color32::from_rgb(0, 168, 252);
@@ -405,7 +409,8 @@ pub fn render_markdown(
             (size * 1.45_f32).max(20.0)
         };
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
+            // No gaps between spans or wrapped lines, so a drag anywhere on the text selects it.
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
             if matches!(block, MdBlock::BlockQuote(_)) {
                 ui.label(egui::RichText::new("▎ ").color(color));
             }
